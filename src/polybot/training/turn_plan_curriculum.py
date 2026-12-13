@@ -129,10 +129,11 @@ def _collect_pairs(candidate, opponent, training, mcts, plan, maps, settings, po
         key = (int(context["map_seed"]), int(context["seat"]))
         seen[key] += 1
         sample = captured[key]
-        index = len(sample) if len(sample) < settings.pairs_per_game else int(rng.integers(seen[key]))
-        if index == len(sample):
+        if len(sample) < settings.pairs_per_game:
             sample.append((context, pair))
-        elif index < len(sample):
+            return
+        index = int(rng.integers(seen[key]))
+        if index < len(sample):
             sample[index] = (context, pair)
 
     evaluation, _ = _play(

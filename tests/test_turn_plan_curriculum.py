@@ -29,6 +29,55 @@ def _game_rows(maps, wins):
     ]
 
 
+def test_collection_reservoir_caps_new_pairs_per_game(monkeypatch):
+    settings = curriculum.TurnPlanCurriculum(pairs_per_game=3)
+    maps = (2137, 2138)
+
+    def play(*args, plan_pair_callback, **kwargs):
+        for seed in maps:
+            for seat in (0, 1):
+                for move in range(100):
+                    plan_pair_callback({"map_seed": seed, "seat": seat, "moves": move}, move)
+        return {"valid": True}, []
+
+    def label(candidate, opponent, captures, *args, **kwargs):
+        assert len(captures) == 2 * len(maps) * settings.pairs_per_game
+        for seed in maps:
+            for seat in (0, 1):
+                moves = {pair for context, pair in captures
+                         if (context["map_seed"], context["seat"]) == (seed, seat)}
+                assert len(moves) == settings.pairs_per_game
+                assert max(moves) >= settings.pairs_per_game
+        return [], {"captured_pairs": len(captures)}
+
+    monkeypatch.setattr(curriculum, "_play", play)
+    monkeypatch.setattr(curriculum, "label_turn_plan_pairs", label)
+    _, report = curriculum._collect_pairs(
+        None, None, TrainingConfig(), MCTSConfig(), TurnPlanConfig(), maps, settings,
+        {"visible_action_history": 32, "max_envs": 4}, "test collection",
+    )
+    assert report["labels"]["captured_pairs"] == 12
+
+
+def test_replay_update_keeps_historical_pairs_above_the_new_per_game_limit(tmp_path):
+    database_path = tmp_path / "maps.sqlite"
+    replay_path = tmp_path / "pairs.npz"
+    identity = {"feature_width": 4}
+
+    def rows(seed, count):
+        return [EncodedValuePosition(np.zeros(4, dtype=np.float32), 0, target, (seed, 0, 0, move), "opening")
+                for move in range(count) for target in (-1.0, 1.0)]
+
+    historical_maps = range(2000, 2048)
+    historical = [row for index, seed in enumerate(historical_maps) for row in rows(seed, 4 if index < 18 else 3)]
+    fresh = rows(2138, 3)
+    curriculum.save_turn_plan_replay(replay_path, historical, identity=identity, attempted_map_seeds=historical_maps)
+    replay = curriculum._update_replay(database_path, replay_path, identity, fresh, (2138,), (2139,), 4096)
+    assert [(row.game_key, row.return_target) for row in replay] == [
+        (row.game_key, row.return_target) for row in historical + fresh
+    ]
+
+
 @pytest.mark.parametrize("improves_gameplay", [False, True])
 def test_round_retains_value_only_after_fresh_gameplay_gate(monkeypatch, tmp_path, improves_gameplay):
     candidate, opponent = _Candidate(), _Candidate()

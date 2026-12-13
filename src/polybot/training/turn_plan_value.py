@@ -50,12 +50,17 @@ def _validate_rebuilt_leaf(leaf, world, player, history):
         raise RuntimeError("replaying the detached turn plan changed model inputs")
 
 
+def _rollout_rng_seeds(seed, key, repeat):
+    return tuple(random_stream_seed(seed, *key, repeat, seat) for seat in (0, 1))
+
+
 @torch.inference_mode()
-def _rollout_values(models, jobs, *, seed, history, temperature, max_actions, batch_size, match_max_moves=None):
+def _rollout_values(models, jobs, *, seed, history, temperature, max_actions, batch_size, match_max_moves=None,
+                    description="label turn-plan continuations"):
     device = next(models[0].parameters()).device
     outcomes = {}
     batches = range(0, len(jobs), batch_size)
-    for start in tqdm(batches, desc="label turn-plan continuations", unit="batch", disable=not jobs):
+    for start in tqdm(batches, desc=description, unit="batch", disable=not jobs):
         group = jobs[start:start + batch_size]
         worlds, rngs = [], []
         for key, _, repeat, leaf in group:
@@ -64,8 +69,7 @@ def _rollout_values(models, jobs, *, seed, history, temperature, max_actions, ba
                 _validate_rebuilt_leaf(leaf, world, key[2], history)
             worlds.append(world)
             # Separate streams for each seat, shared across the two branches.
-            rngs.append(tuple(np.random.default_rng(random_stream_seed(seed, *key, repeat, seat))
-                              for seat in (0, 1)))
+            rngs.append(tuple(np.random.default_rng(stream) for stream in _rollout_rng_seeds(seed, key, repeat)))
         active = list(range(len(group)))
         horizons = [max_actions if match_max_moves is None else min(
             max_actions, match_max_moves - key[3] - getattr(leaf, "actions_taken", 0),

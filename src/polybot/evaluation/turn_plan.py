@@ -16,8 +16,9 @@ class TurnPlanArena(PublicGameMirrors):
     def __init__(
         self, models, device, training, seeds, config, history, *,
         belief_retries, belief_temperature, pair_callback=None, move_callback=None,
+        diagnostic_callback=None, diagnostic_margin=0.025, diagnostic_third_turn_max_actions=0,
     ):
-        if config.third_turn_max_actions and len(training.player_tribes) != 2:
+        if (config.third_turn_max_actions or diagnostic_third_turn_max_actions) and len(training.player_tribes) != 2:
             raise ValueError("third-turn value comparison requires exactly two players")
         super().__init__(training, seeds, history)
         self.config = config
@@ -27,6 +28,11 @@ class TurnPlanArena(PublicGameMirrors):
         )
         self.pair_callback = pair_callback
         self.move_callback = move_callback
+        self.diagnostic_callback = diagnostic_callback
+        self.diagnostic_options = {} if diagnostic_callback is None else {
+            "diagnostic_margin": diagnostic_margin,
+            "diagnostic_third_turn_max_actions": diagnostic_third_turn_max_actions,
+        }
         self.previous_players = np.full(len(seeds), -1, dtype=np.int32)
         self.turns = np.zeros(len(seeds), dtype=np.int32)
         self.next_attempt = np.ones(len(seeds), dtype=np.int32)
@@ -58,12 +64,15 @@ class TurnPlanArena(PublicGameMirrors):
             seed=random_stream_seed(
                 self.training.seed, context["map_seed"], context["seat"], context["moves"],
             ),
+            **self.diagnostic_options,
         )
         self.stats.update(decision.metrics)
         self.stats[f"decision_{decision.reason}"] += 1
         self.pending[row].extend(zip(decision.actions, decision.observations, strict=True))
         if self.pair_callback is not None and decision.pair is not None:
             self.pair_callback(context, decision.pair)
+        if self.diagnostic_callback is not None and decision.diagnostic is not None:
+            self.diagnostic_callback(context, decision.diagnostic)
 
     def refine(self, request, active, selected, indices, moves):
         """Replace an action row only after checking the matching public packet."""

@@ -40,6 +40,7 @@ class TurnPlanCurriculum:
     minimum_informative_pairs: int = 6
     minimum_gain: float = 0.02
     policy_updates: int = 0
+    diagnostic_maps: int = 0
 
     def __post_init__(self):
         if min(self.collection_maps, self.selection_maps, self.minimum_arena_maps) < 2:
@@ -53,6 +54,8 @@ class TurnPlanCurriculum:
             raise ValueError("paired continuation temperature must be finite and positive")
         if self.policy_updates < 0 or not 0 <= self.minimum_gain < 1:
             raise ValueError("invalid policy update budget or admission margin")
+        if self.diagnostic_maps < 0:
+            raise ValueError("turn plan diagnostic map count must be nonnegative")
 
 
 def _allocate_schedules(database_path, seed, evaluation_seed, settings):
@@ -73,13 +76,16 @@ def _allocate_schedules(database_path, seed, evaluation_seed, settings):
                 ("policy_data", seed + 75_000_021, settings.collection_maps),
                 ("policy_arena", evaluation_seed + 150_000_023, settings.arena_maps),
             ])
+        if settings.diagnostic_maps:
+            blocks.append(("diagnostics", evaluation_seed + 250_000_029, settings.diagnostic_maps))
         for split, preferred, count in blocks:
             first = _fresh_map_seed(preferred, 2 * count, history.keys())
             maps = tuple(range(first, first + count))
             schedules[split] = maps
             database.executemany("INSERT INTO maps VALUES (?, ?)", ((item, split) for item in maps))
             history.update(dict.fromkeys(maps, split))
-    held_out = tuple(seed for seed, split in history.items() if split in {"selection", "value_arena", "policy_arena"})
+    held_out = tuple(seed for seed, split in history.items()
+                     if split in {"selection", "value_arena", "policy_arena", "diagnostics"})
     outside_selection = tuple(seed for seed, split in history.items() if split != "selection")
     return schedules, held_out, outside_selection
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 from dataclasses import asdict
 from pathlib import Path
 
@@ -17,8 +18,8 @@ from polybot.evaluation.matches import evaluate_direct_matches, evaluate_matches
 from polybot.infrastructure.device import select_device
 from polybot.infrastructure.model_io import load_model
 from polybot.training.cli import (
-    add_environment_options, add_turn_plan_options, print_summary,
-    training_config_from_args, turn_plan_config_from_args,
+    add_environment_options, add_turn_plan_diagnostic_options, add_turn_plan_options, print_summary,
+    training_config_from_args, turn_plan_config_from_args, turn_plan_diagnostic_options_from_args,
 )
 from polybot.training.routed_self_play_pool import evaluate_matches_pool
 from polybot.training.run_artifacts import _jsonable
@@ -42,7 +43,7 @@ def main() -> None:
     parser.add_argument(
         "--mode",
         choices=(
-            "mcts", "flat", "mcts-vs-raw", "mcts-turn-reply", "turn-plan", "mcts-diagnostics",
+            "mcts", "flat", "mcts-vs-raw", "mcts-turn-reply", "turn-plan", "turn-plan-diagnostics", "mcts-diagnostics",
             "mcts-value-ablation", "mcts-value-diagnostics", "mcts-first-divergence", "mcts-value-matrix",
             "mcts-branch-agreement", "mcts-value-regression", "mcts-value-disagreements",
         ),
@@ -144,6 +145,7 @@ def main() -> None:
         help="Minimum number of candidate turns between third-turn attempts (default: 6)",
     )
     add_turn_plan_options(parser, third_turn=True)
+    add_turn_plan_diagnostic_options(parser)
     parser.add_argument("--inference-batch-size", type=int, default=32)
     parser.add_argument(
         "--mcts-threads", type=int,
@@ -176,10 +178,19 @@ def main() -> None:
     )
     args = parser.parse_args()
     turn_reply_mode = args.mode == "mcts-turn-reply"
-    turn_plan_mode = args.mode == "turn-plan"
+    turn_plan_diagnostic_mode = args.mode == "turn-plan-diagnostics"
+    turn_plan_mode = args.mode == "turn-plan" or turn_plan_diagnostic_mode
     paired_search_mode = turn_reply_mode or turn_plan_mode or args.mode == "mcts-vs-raw"
     if args.turn_plan_third_turn_max_actions and not turn_plan_mode:
-        parser.error("--turn-plan-third-turn-max-actions requires --mode turn-plan")
+        parser.error("--turn-plan-third-turn-max-actions requires a turn-plan mode")
+    if turn_plan_diagnostic_mode and args.turn_plan_diagnostic_positions == 0:
+        args.turn_plan_diagnostic_positions = 6
+    try:
+        turn_plan_diagnostics = turn_plan_diagnostic_options_from_args(args)
+    except ValueError as error:
+        parser.error(str(error))
+    if turn_plan_diagnostics is not None and (not turn_plan_mode or args.turn_plan_third_turn_max_actions < 1):
+        parser.error("turn-plan diagnostics require a turn-plan mode and a positive --turn-plan-third-turn-max-actions")
     if args.belief_particle_temperature is None:
         args.belief_particle_temperature = 0.15 if (turn_reply_mode or turn_plan_mode) else 0.0
     if args.require_native_actor_search or turn_reply_mode or turn_plan_mode:
@@ -190,7 +201,7 @@ def main() -> None:
         )):
             parser.error("install the patched PolyEnv described in integrations/README.md")
     if args.map_seeds is not None and not paired_search_mode:
-        parser.error("--map-seeds requires --mode mcts-vs-raw, mcts-turn-reply or turn-plan")
+        parser.error("--map-seeds requires a paired search benchmark or turn-plan diagnostics")
     if args.map_seeds and len(set(args.map_seeds)) != len(args.map_seeds):
         parser.error("--map-seeds must be distinct")
     if not paired_search_mode and (args.leaf_value_scale, args.opponent_leaf_value_scale) != (1.0, 1.0):
@@ -471,10 +482,12 @@ def main() -> None:
             pool_options["prior_scale"] = 1.0
             pool_options["belief_action_mode"] = args.belief_action_mode or "strict"
             if turn_plan is not None:
-                from polybot.evaluation.mcts_benchmark import evaluate_turn_plan_benchmark
+                from polybot.evaluation.mcts_benchmark import evaluate_turn_plan_benchmark, evaluate_turn_plan_diagnostics
 
-                evaluate = evaluate_turn_plan_benchmark
+                evaluate = evaluate_turn_plan_diagnostics if turn_plan_diagnostic_mode else evaluate_turn_plan_benchmark
                 pool_options["turn_plan"] = turn_plan
+                if turn_plan_diagnostics is not None:
+                    pool_options["diagnostics"] = turn_plan_diagnostics
             elif turn_reply is None:
                 evaluate = evaluate_mcts_search_gain
             else:
@@ -525,6 +538,15 @@ def _report(summary, path: Path | None) -> None:
     if path is not None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+    diagnostics = summary.get("turn_plan_diagnostics")
+    if diagnostics is not None:
+        selected = diagnostics["selected_by_kind"]
+        print(
+            f"turn plan diagnostics | status={diagnostics['status']} | vetoes={selected.get('third_turn_veto', 0)} | "
+            f"near_threshold={selected.get('below_threshold', 0)} | paired_repeats="
+            f"{diagnostics['completed_paired_repeats']}/{diagnostics['planned_paired_repeats']}",
+            file=sys.stderr,
+        )
     print_summary(summary)
 
 

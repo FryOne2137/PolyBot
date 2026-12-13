@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from math import isfinite
 import secrets
 from pathlib import Path
 from typing import Dict
@@ -79,6 +80,33 @@ def turn_plan_config_from_args(args: argparse.Namespace):
         third_turn_max_actions=getattr(args, "turn_plan_third_turn_max_actions", 0),
         third_turn_value_gap=getattr(args, "turn_plan_third_turn_value_gap", 0.15),
     )
+
+
+def add_turn_plan_diagnostic_options(parser: argparse.ArgumentParser) -> None:
+    options = parser.add_argument_group("Paired turn-plan diagnostics")
+    options.add_argument("--turn-plan-diagnostic-positions", type=int, default=0,
+                         help="Maximum rejected positions to replay (0 disables diagnostics)")
+    options.add_argument("--turn-plan-diagnostic-margin", type=float, default=0.025,
+                         help="Distance below the plan acceptance threshold for near misses")
+    options.add_argument("--turn-plan-diagnostic-repeats", type=int, default=3,
+                         help="Paired terminal rollouts per selected position")
+    options.add_argument("--turn-plan-diagnostic-temperature", type=float, default=0.5,
+                         help="Raw policy temperature in rollouts")
+    options.add_argument("--turn-plan-diagnostic-max-actions", type=int, default=1600,
+                         help="Continuation action cap per branch")
+
+
+def turn_plan_diagnostic_options_from_args(args: argparse.Namespace):
+    positions = args.turn_plan_diagnostic_positions
+    repeats = args.turn_plan_diagnostic_repeats
+    margin = args.turn_plan_diagnostic_margin
+    temperature = args.turn_plan_diagnostic_temperature
+    max_actions = args.turn_plan_diagnostic_max_actions
+    if (positions < 0 or repeats < 1 or max_actions < 1 or not 0 < margin <= 2
+            or not isfinite(temperature) or temperature < 0):
+        raise ValueError("turn-plan diagnostics require valid counts, a positive margin and nonnegative temperature")
+    return dict(positions=positions, repeats=repeats, temperature=temperature, max_actions=max_actions,
+                margin=margin) if positions else None
 
 
 def training_run_from_args(args: argparse.Namespace, stage: str) -> TrainingRun:

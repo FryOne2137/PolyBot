@@ -73,7 +73,7 @@ from .self_play_pool_train import (
 from .value_targets import Transition
 
 if TYPE_CHECKING:
-    from ..planning.turn_plan import TurnPlanConfig, TurnPlanPair
+    from ..planning.turn_plan import TurnPlanConfig, TurnPlanDiagnostic, TurnPlanPair
 
 GameCallback = Callable[[Mapping[str, Any]], None]
 ActionCallback = Callable[[np.ndarray, Mapping[str, np.ndarray], np.ndarray], None]
@@ -2248,6 +2248,9 @@ def evaluate_matches_pool(
     turn_plan: TurnPlanConfig | None = None,
     plan_pair_callback: Callable[[Mapping[str, int], TurnPlanPair], None] | None = None,
     plan_move_callback: Callable[[Mapping[str, int], Mapping[str, np.ndarray], int, int], None] | None = None,
+    plan_diagnostic_callback: Callable[[Mapping[str, int], TurnPlanDiagnostic], None] | None = None,
+    plan_diagnostic_margin: float = 0.025,
+    plan_diagnostic_third_turn_max_actions: int = 0,
 ) -> Dict[str, Any]:
     """Run deterministic paired evaluation on a supplied or generated map set.
 
@@ -2279,8 +2282,8 @@ def evaluate_matches_pool(
 
     ``turn_plan`` compares full turns without native tree expansion. Model A falls
     back to its public raw policy whenever a simulated plan cannot be followed.
-    Plan callbacks receive the map, seat and move where a pair was collected or
-    the first departure from raw was played. Move packets are borrowed.
+    Plan callbacks receive the map, seat and move for collected pairs, rejected
+    plans of interest and departures from raw. Move packets are borrowed.
     """
     if games < 2 or games % 2:
         raise ValueError("games must be positive and even for paired evaluation")
@@ -2301,8 +2304,14 @@ def evaluate_matches_pool(
         raise ValueError("turn-reply evaluation requires MCTS model A, raw model B and fixed pairs")
     if turn_plan is not None and (not raw_only or replace_failed_pairs):
         raise ValueError("turn-plan evaluation requires public policy models and fixed pairs")
-    if turn_plan is None and (plan_pair_callback is not None or plan_move_callback is not None):
+    if turn_plan is None and any(callback is not None for callback in (
+        plan_pair_callback, plan_move_callback, plan_diagnostic_callback,
+    )):
         raise ValueError("plan callbacks require turn-plan evaluation")
+    if plan_diagnostic_callback is not None and (
+        not 0 < plan_diagnostic_margin <= 2 or plan_diagnostic_third_turn_max_actions < 0
+    ):
+        raise ValueError("turn-plan diagnostics require a positive margin and nonnegative third-turn budget")
     if not 0.0 <= turn_reply_value_scale <= 1.0:
         raise ValueError("turn_reply_value_scale must be in [0, 1]")
     fixed_map_seeds = None
@@ -2422,6 +2431,8 @@ def evaluate_matches_pool(
                     (model_a, model_b), search.device, training, seeds, turn_plan, visible_action_history,
                     belief_retries=evaluation_belief_retries, belief_temperature=mcts.belief_particle_temperature,
                     pair_callback=plan_pair_callback, move_callback=plan_move_callback,
+                    diagnostic_callback=plan_diagnostic_callback, diagnostic_margin=plan_diagnostic_margin,
+                    diagnostic_third_turn_max_actions=plan_diagnostic_third_turn_max_actions,
                 )
             request = search.reset(seeds, assignments)
             done = np.zeros(count, dtype=bool)

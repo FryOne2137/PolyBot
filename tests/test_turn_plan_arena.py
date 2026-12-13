@@ -61,6 +61,27 @@ def test_real_plan_prefix_is_checked_and_replanned_at_most_once(monkeypatch):
     assert arena.stats["turns_changed"] == 1
 
 
+def test_turn_plan_arena_passes_diagnostic_context_separately_from_training_pairs(monkeypatch):
+    recorded = []
+    diagnostic = object()
+
+    def decide(env, *, raw_action, seed, capture_pair, diagnostic_margin, diagnostic_third_turn_max_actions):
+        assert raw_action == 1 and not capture_pair
+        assert diagnostic_margin == 0.025 and diagnostic_third_turn_max_actions == 16
+        return TurnPlanDecision(diagnostic=diagnostic)
+
+    monkeypatch.setattr(turn_plan, "TurnPlanSearch", lambda *args, **kwargs: SimpleNamespace(decide=decide))
+    arena = turn_plan.TurnPlanArena(
+        (None, None), None, TrainingConfig(device="cpu"), [17], TurnPlanConfig(), 32,
+        belief_retries=0, belief_temperature=0, diagnostic_third_turn_max_actions=16,
+        diagnostic_callback=lambda context, sample: recorded.append((context, sample)),
+    )
+    context = {"map_seed": 17, "game_index": 0, "seat": 1, "moves": 4, "turn": 1}
+    arena._attempt(0, None, context, 1)
+    assert recorded == [(context, diagnostic)]
+    assert not arena.pending[0]
+
+
 @pytest.mark.parametrize("broken_tree", [False, True])
 def test_turn_plan_benchmark_keeps_public_paired_comparison(monkeypatch, broken_tree):
     calls = []
@@ -130,3 +151,31 @@ def test_turn_plan_benchmark_compares_third_turn_on_the_same_maps_and_seats(monk
         assert gain["terminal_paired_maps"] == 2
     gain = report["turn_plan_third_turn_vs_turn_plan"]
     assert gain["overhead_seconds"] == 3.0 and gain["elapsed_ratio"] == 2.0
+
+
+@pytest.mark.parametrize("audit_only", [False, True])
+def test_diagnostics_capture_is_routed_to_followup_arm(monkeypatch, audit_only):
+    calls = []
+
+    def run(*args, game_callback, **options):
+        calls.append(options)
+        for index, seed in enumerate(options["map_seeds"]):
+            game_callback({"map_seed": seed, "model_a_player": index % 2, "score_a": 0.5, "truncated": False})
+        return {"valid": True}
+
+    monkeypatch.setattr(mcts_benchmark, "evaluate_matches_pool", run)
+    evaluate = (mcts_benchmark.evaluate_turn_plan_diagnostics if audit_only else
+                mcts_benchmark.evaluate_turn_plan_benchmark)
+    plan = TurnPlanConfig(third_turn_max_actions=16)
+    report = evaluate(
+        None, None, TrainingConfig(), None, [17, 61], turn_plan=plan,
+        diagnostics={"positions": 6, "repeats": 3, "temperature": 0.5, "max_actions": 1600, "margin": 0.025},
+    )
+
+    assert len(calls) == (1 if audit_only else 4)
+    assert all("plan_diagnostic_callback" not in call for call in calls[:-1])
+    assert calls[-1]["turn_plan"] == plan and not calls[-1]["model_a_uses_mcts"]
+    assert calls[-1]["map_seeds"] == (17, 17, 61, 61)
+    assert callable(calls[-1]["plan_diagnostic_callback"])
+    assert report["turn_plan_diagnostics"]["status"] == "no_matching_positions"
+    assert report["turn_plan_diagnostics"]["margin_below_threshold"] == 0.025

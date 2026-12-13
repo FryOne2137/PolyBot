@@ -178,6 +178,72 @@ def test_incomplete_third_turn_preserves_two_turn_decision(monkeypatch, timeout_
     assert decision.metrics["third_turn_decisions_changed"] == 0
 
 
+def test_diagnostic_preserves_actual_third_turn_veto(monkeypatch):
+    class VetoWorld(_ThirdTurnWorld):
+        def model_request_numpy(self):
+            packet = super().model_request_numpy()
+            # Keep the planned observation consistent across the mock particles.
+            packet["map_tokens"][0, 0] = 0
+            return packet
+
+        def value(self):
+            if len(self.trace) >= 5:
+                # Positive is good for the opponent at this leaf.
+                return 0.8 if self.trace[1] == 20 else -0.8
+            return 0.4 if self.trace[1:2] == [20] else 0.0
+
+    root = VetoWorld()
+    search = _planner(monkeypatch, world_type=VetoWorld, third_turn_max_actions=2, confirmation_changes=True)
+    decision = search.decide(root, raw_action=10, seed=7, diagnostic_margin=0.02, diagnostic_third_turn_max_actions=1)
+    assert decision.metrics["third_turn_decisions_changed"] == 1
+    assert decision.actions == ()
+    assert decision.pair is None
+    diagnostic = decision.diagnostic
+    assert diagnostic is not None
+    assert diagnostic.kind == "third_turn_veto"
+    assert diagnostic.reason == decision.reason
+    first, confirmation = diagnostic.hypotheses
+    assert first.two_turn_gain == pytest.approx(0.1)
+    assert first.third_turn_gain == pytest.approx(-0.4)
+    assert not first.third_turn_shadow
+    assert confirmation.two_turn_gain == pytest.approx(0.1)
+    assert confirmation.third_turn_scores is None
+    assert confirmation.hypothesis_id != first.hypothesis_id
+    assert diagnostic.pair.raw.make_world().trace == [10, 10, 10]
+    assert diagnostic.pair.alternative.make_world().trace == [10, 20, 10]
+    assert diagnostic.raw_actions == (10, 10)
+    assert diagnostic.alternative_actions == (10, 20)
+    assert root.trace == []
+
+
+def test_diagnostic_shadows_third_turn_without_changing_training_decision(monkeypatch):
+    class NearThresholdWorld(_ThirdTurnWorld):
+        def value(self):
+            if len(self.trace) >= 5:
+                return super().value()
+            return 0.16 if self.trace[1:2] == [20] else 0.0
+
+    root = NearThresholdWorld()
+    search = _planner(monkeypatch, world_type=NearThresholdWorld)
+    baseline = search.decide(root, raw_action=10, seed=7, capture_pair=True)
+    audited = search.decide(root, raw_action=10, seed=7, capture_pair=True,
+                            diagnostic_margin=0.02, diagnostic_third_turn_max_actions=2)
+    assert audited.actions == baseline.actions == ()
+    assert audited.reason == baseline.reason == "raw_preferred"
+    assert audited.metrics == baseline.metrics
+    assert baseline.diagnostic is None
+    diagnostic = audited.diagnostic
+    assert diagnostic is not None
+    assert diagnostic.kind == "below_threshold"
+    assert diagnostic.pair is audited.pair
+    first, = diagnostic.hypotheses
+    assert first.two_turn_gain == pytest.approx(0.04)
+    assert first.third_turn_gain == pytest.approx(0.4)
+    assert first.third_turn_shadow
+    assert audited.pair.alternative.world.trace == [10, 20, 10]
+    assert root.trace == []
+
+
 def test_public_signature_guards_observations_and_legal_actions():
     before = _World().model_request_numpy()
     after = deepcopy(before)

@@ -149,7 +149,46 @@ def run_paired_pool_arm(model_a, model_b, training, mcts, map_seeds, **pool_opti
     return report, rows
 
 
-def evaluate_turn_plan_benchmark(model_a, model_b, training, mcts, map_seeds, *, turn_plan, **pool_options):
+def _turn_plan_diagnostic_capture(turn_plan, diagnostics, pool_options):
+    from .turn_plan_diagnostics import TurnPlanDiagnosticCollector
+
+    if not turn_plan.third_turn_max_actions:
+        raise ValueError("turn-plan diagnostics require a positive third-turn budget")
+    settings = dict(diagnostics)
+    margin = settings.pop("margin")
+    collector = TurnPlanDiagnosticCollector(batch_size=pool_options.get("max_envs", 4), **settings)
+    return collector, {
+        "plan_diagnostic_callback": collector.capture,
+        "plan_diagnostic_margin": margin,
+        "plan_diagnostic_third_turn_max_actions": turn_plan.third_turn_max_actions,
+    }
+
+
+def _turn_plan_diagnostic_report(collector, model_a, model_b, training, diagnostics, pool_options):
+    result = collector.report(
+        model_a, model_b, training, visible_action_history=pool_options.get("visible_action_history", 0),
+    )
+    result["margin_below_threshold"] = diagnostics["margin"]
+    return result
+
+
+def evaluate_turn_plan_diagnostics(model_a, model_b, training, mcts, map_seeds, *, turn_plan, diagnostics, **pool_options):
+    """Play the follow-up planner and audit its rejects without running the other arms."""
+    collector, capture = _turn_plan_diagnostic_capture(turn_plan, diagnostics, pool_options)
+    label = pool_options.get("model_a_label", "model A")
+    arm, _ = run_paired_pool_arm(model_a, model_b, training, mcts, map_seeds, **{
+        **pool_options, **capture, "turn_plan": turn_plan, "model_a_uses_mcts": False,
+        "model_a_label": f"{label} (turn-plan diagnostics)",
+    })
+    return {
+        "turn_plan_third_turn": arm,
+        "turn_plan_diagnostics": _turn_plan_diagnostic_report(
+            collector, model_a, model_b, training, diagnostics, pool_options,
+        ),
+    }
+
+
+def evaluate_turn_plan_benchmark(model_a, model_b, training, mcts, map_seeds, *, turn_plan, diagnostics=None, **pool_options):
     """Compare raw, native MCTS and each full-turn planner on the same pair schedule."""
     schedule = _map_schedule(map_seeds)
     args = (model_a, model_b, training, mcts, schedule)
@@ -162,6 +201,9 @@ def evaluate_turn_plan_benchmark(model_a, model_b, training, mcts, map_seeds, *,
     ]
     if use_third_turn:
         variants.append(("turn_plan_third_turn", "turn plan with follow-up", turn_plan))
+    collector, capture = (None, {}) if diagnostics is None else _turn_plan_diagnostic_capture(
+        turn_plan, diagnostics, pool_options,
+    )
 
     arms = {}
     label = pool_options.get("model_a_label", "model A")
@@ -173,6 +215,8 @@ def evaluate_turn_plan_benchmark(model_a, model_b, training, mcts, map_seeds, *,
         }
         if configuration is not None:
             options["turn_plan"] = configuration
+        if name == "turn_plan_third_turn":
+            options.update(capture)
         arms[name] = run_paired_pool_arm(*args, **options)
 
     report = {name: result for name, (result, _) in arms.items()}
@@ -191,6 +235,10 @@ def evaluate_turn_plan_benchmark(model_a, model_b, training, mcts, map_seeds, *,
             "overhead_seconds": candidate["elapsed_seconds"] - baseline_seconds,
             "elapsed_ratio": candidate["elapsed_seconds"] / baseline_seconds if baseline_seconds else None,
         }
+    if collector is not None:
+        report["turn_plan_diagnostics"] = _turn_plan_diagnostic_report(
+            collector, model_a, model_b, training, diagnostics, pool_options,
+        )
     return report
 
 

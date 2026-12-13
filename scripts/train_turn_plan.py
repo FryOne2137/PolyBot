@@ -14,18 +14,21 @@ add_local_source_root()
 import torch
 
 from polybot.config import MCTSConfig
+from polybot.evaluation.mcts_benchmark import evaluate_turn_plan_diagnostics
 from polybot.infrastructure.device import select_device
 from polybot.infrastructure.model_io import load_model
 from polybot.training.cli import (
     add_environment_options,
     add_run_options,
+    add_turn_plan_diagnostic_options,
     add_turn_plan_options,
     print_summary,
     training_config_from_args,
     training_run_from_args,
     turn_plan_config_from_args,
+    turn_plan_diagnostic_options_from_args,
 )
-from polybot.training.flat_experiments import FlatImprovements
+from polybot.training.flat_experiments import FlatImprovements, isolated_rng
 from polybot.training.turn_plan_curriculum import TurnPlanCurriculum, run_turn_plan_round
 
 
@@ -34,6 +37,7 @@ def main() -> None:
     add_environment_options(parser)
     add_run_options(parser)
     add_turn_plan_options(parser)
+    add_turn_plan_diagnostic_options(parser)
     parser.add_argument("--model-in", type=Path, required=True)
     parser.add_argument("--opponent", type=Path, required=True, help="Frozen raw opponent for the paired arenas")
     parser.add_argument("--checkpoint-dir", type=Path, required=True)
@@ -45,6 +49,8 @@ def main() -> None:
     parser.add_argument("--selection-maps", type=int, default=6)
     parser.add_argument("--arena-maps", type=int, default=12)
     parser.add_argument("--minimum-arena-maps", type=int, default=8)
+    parser.add_argument("--turn-plan-diagnostic-maps", type=int, default=4,
+                        help="Number of additional paired maps for the enabled post-round diagnostic")
     parser.add_argument("--minimum-gain", type=float, default=0.02)
     parser.add_argument("--pairs-per-game", type=int, default=3)
     parser.add_argument("--rollout-repeats", type=int, default=3)
@@ -74,6 +80,9 @@ def main() -> None:
     try:
         training = training_config_from_args(args)
         plan = turn_plan_config_from_args(args)
+        diagnostics = turn_plan_diagnostic_options_from_args(args)
+        if diagnostics is not None and args.turn_plan_diagnostic_maps < 1:
+            parser.error("enabled turn plan diagnostics require at least one diagnostic map")
         if not plan.value_scale:
             parser.error("turn plan value fitting requires a positive --turn-plan-value-scale")
         settings = TurnPlanCurriculum(
@@ -83,6 +92,7 @@ def main() -> None:
             rollout_repeats=args.rollout_repeats, rollout_max_actions=args.rollout_max_actions,
             rollout_temperature=args.rollout_temperature, minimum_informative_pairs=args.minimum_informative_pairs,
             policy_updates=args.policy_updates,
+            diagnostic_maps=args.turn_plan_diagnostic_maps if diagnostics is not None else 0,
         )
         value_settings = FlatImprovements(
             value_updates=args.value_updates, value_batch_size=args.value_batch_size,
@@ -112,14 +122,14 @@ def main() -> None:
     for index in range(1, args.rounds + 1):
         child = run.child(f"round_{index:03d}")
         round_seed = (training.seed - 1 + (index - 1) * 10_000_019) % (2**31 - 1) + 1
+        round_training = replace(training, seed=round_seed)
         report = run_turn_plan_round(
-            model, opponent, replace(training, seed=round_seed),
+            model, opponent, round_training,
             mcts, plan, settings, value_settings, evaluation_seed=args.evaluation_seed + (index - 1) * 20_000_033,
             replay_directory=args.replay_dir, checkpoint_dir=args.checkpoint_dir,
             checkpoint_prefix=args.checkpoint_prefix, pool_options=pool_options, run=child,
         )
         checkpoint = report["policy_checkpoint"] or report["value_checkpoint"] or checkpoint
-        child.finish(report, plots=False)
         fit = report["value_fit"]
         summary = {
             "round": index, "replay_pairs": report["replay_pairs"],
@@ -127,6 +137,31 @@ def main() -> None:
             "policy_accepted": report["policy_accepted"], "incumbent": str(checkpoint),
             "summary": str(child.directory / "summary.json"),
         }
+        if diagnostics is not None:
+            maps = report["maps"]["diagnostics"]
+            try:
+                with isolated_rng():
+                    audit = evaluate_turn_plan_diagnostics(
+                        model, opponent, replace(round_training, seed=maps[0]), mcts, maps,
+                        turn_plan=replace(plan, third_turn_max_actions=16), diagnostics=diagnostics, **pool_options,
+                    )
+            except (RuntimeError, ValueError) as error:
+                report["turn_plan_diagnostics"] = {
+                    "status": "audit_failed", "selected_positions": 0, "completed_paired_repeats": 0,
+                    "positions": [], "error": f"{type(error).__name__}: {error}",
+                }
+            else:
+                report.update(audit)
+            diagnostic = report["turn_plan_diagnostics"]
+            summary["diagnostic"] = {
+                name: diagnostic[name] for name in ("status", "selected_positions", "completed_paired_repeats")
+            }
+            if diagnostic.get("error"):
+                summary["diagnostic"]["error"] = diagnostic["error"]
+            child.event("turn_plan_diagnostics", **summary["diagnostic"])
+            print(f"turn plan diagnostics | status={diagnostic['status']} | positions={diagnostic['selected_positions']} | "
+                  f"completed_paired_repeats={diagnostic['completed_paired_repeats']}", flush=True)
+        child.finish(report, plots=False)
         rounds.append(summary)
         run.event("turn_plan_round", **summary)
         print(f"turn plan round {index}/{args.rounds} | pairs={report['replay_pairs']} | "

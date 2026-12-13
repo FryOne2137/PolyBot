@@ -23,10 +23,12 @@ from ..evaluation.mcts_diagnostics import (
 )
 from ..evaluation.public_rollouts import PublicRolloutPool
 from ..models.policy_value_belief import PolicyValueBeliefNet
+from ..planning.turn_reply import TurnReplyConfig
 from .belief_recovery import BeliefRecoveryRequired
 from .flat_value import EncodedValuePosition, VALUE_PHASES
 from .routed_self_play_pool import (
     RoutedPoolSearch,
+    _EVALUATION_POSITION_RECOVERY_CYCLES,
     _MAX_EVALUATION_PAIR_REPLACEMENTS,
     _evaluation_belief_retries,
     _slice_rows,
@@ -84,8 +86,19 @@ def collect_mcts_terminal_value_games(
     turn_starts_only: bool = False,
     model_a_uses_mcts: bool = True,
     position_callback: Callable[[EncodedValuePosition, _ReplayPosition, Sequence[int]], None] | None = None,
+    include_forced_value_positions: bool = False,
+    turn_reply: TurnReplyConfig | None = None,
+    turn_reply_value_scale: float = 1.0,
+    belief_recovery_cycles: int = _EVALUATION_POSITION_RECOVERY_CYCLES,
+    prior_scale: float = 0.0,
+    belief_action_mode: str = "root_shield",
 ) -> tuple[list[EncodedValuePosition], dict[str, Any]]:
     """Sample apprentice turns from complete paired games."""
+    search_options = dict(belief_recovery_cycles=belief_recovery_cycles, prior_scale=prior_scale)
+    if turn_reply is not None:
+        if not model_a_uses_mcts:
+            raise ValueError("turn-reply terminal labels require MCTS for the candidate")
+        search_options.update(turn_reply=turn_reply, turn_reply_value_scale=turn_reply_value_scale)
     rng = np.random.default_rng(training.seed ^ 0x56414C)
     device = next(model.parameters()).device
     quota, remainder = divmod(positions_per_game, len(VALUE_PHASES))
@@ -94,6 +107,7 @@ def collect_mcts_terminal_value_games(
     attempted: list[int] = []
     invalid_batches = []
     finished_maps: list[int] = []
+    reply_metrics: dict[str, float] = defaultdict(float)
     excluded = set(excluded_map_seeds)
     max_attempts = games // 2 + (_MAX_EVALUATION_PAIR_REPLACEMENTS if replace_incomplete else 0)
     cursor = training.seed
@@ -122,7 +136,9 @@ def collect_mcts_terminal_value_games(
                 eligible &= previous_agents[indices] != agents
                 previous_agents[indices[played]] = agents[played]
             if position_callback is not None:
-                eligible &= request["action_mask"].sum(axis=1) >= 2
+                can_branch = request["action_mask"].sum(axis=1) >= 2
+                if not include_forced_value_positions:
+                    eligible &= can_branch
                 for row in np.flatnonzero(played):
                     prefixes[int(indices[row])].append(int(actions[row]))
             rows = np.flatnonzero(eligible)
@@ -130,7 +146,10 @@ def collect_mcts_terminal_value_games(
                 features = _encode_value_rows(model, training, device, request, rows)
                 for row, state in zip(rows, features, strict=True):
                     index = int(indices[row])
-                    fingerprint = _position_fingerprint(request, row) if position_callback is not None else None
+                    fingerprint = (
+                        _position_fingerprint(request, row)
+                        if position_callback is not None and can_branch[row] else None
+                    )
                     positions[index].append((int(moves[index]), int(request["state"][row, 0]), state, fingerprint))
             moves[indices[played]] += 1
 
@@ -141,15 +160,20 @@ def collect_mcts_terminal_value_games(
             model, opponent, replace(training, seed=seeds[0]), mcts, len(schedule),
             model_a_uses_mcts=model_a_uses_mcts, model_b_uses_mcts=False,
             leaf_value_scale=leaf_value_scale, opponent_leaf_value_scale=opponent_value_scale,
-            map_seeds=schedule, replace_failed_pairs=False, belief_action_mode="root_shield",
+            map_seeds=schedule, replace_failed_pairs=False, belief_action_mode=belief_action_mode,
             belief_retries=belief_retries,
             num_threads=num_threads, max_envs=len(schedule), max_pending_leaves=max_pending_leaves,
             visible_action_history=visible_action_history, model_a_label=f"{label} {len(outcomes)}/{games}",
             model_b_label="raw opponent", action_callback=collect, game_callback=record,
+            **search_options,
         )
         if not evaluation["valid"]:
             invalid_batches.append({"map_seeds": seeds, "reason": evaluation.get("invalid_reason")})
             continue
+        if turn_reply is not None:
+            for name, value in evaluation.items():
+                if name.startswith("turn_reply_") and name != "turn_reply_value_scale":
+                    reply_metrics[name] += float(value)
         if evaluation["evaluated_map_seeds"] != schedule or set(records) != {
             (seed, side) for seed in seeds for side in (0, 1)
         }:
@@ -176,14 +200,14 @@ def collect_mcts_terminal_value_games(
                         move, turn, state, fingerprint = bucket[row]
                         example = EncodedValuePosition(state, turn, target, key, phase)
                         examples.append(example)
-                        if position_callback is not None:
+                        if position_callback is not None and fingerprint is not None:
                             position_callback(
                                     example, _ReplayPosition(2 * (len(finished_maps) - 1) + key[1],
                                                              seed, key[1], move, fingerprint),
                                 prefixes[game_index],
                             )
 
-    return examples, {
+    report = {
         "valid": len(outcomes) == games,
         "planned_games": games, "terminal_games": len(outcomes), "truncated_games": truncated_games,
         "map_seeds": finished_maps, "attempted_map_seeds": attempted, "invalid_batches": invalid_batches,
@@ -195,6 +219,9 @@ def collect_mcts_terminal_value_games(
         "phase_definition": "thirds_of_completed_game_by_action_index",
         "phases": {phase: sum(example.phase == phase for example in examples) for phase in VALUE_PHASES},
     }
+    if turn_reply is not None:
+        report["turn_reply_metrics"] = dict(reply_metrics)
+    return examples, report
 
 
 def _branch_examples(

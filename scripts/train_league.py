@@ -98,6 +98,10 @@ def main(*, fixed_training_stage: str | None = None) -> None:
     )
     parser.add_argument("--population-updates-per-game", type=int, default=2)
     parser.add_argument(
+        "--population-value-target", choices=("terminal", "td-lambda"), default="terminal",
+        help="Value supervision from final outcomes or configured TD(lambda) returns.",
+    )
+    parser.add_argument(
         "--population-optimisation-block-updates", type=int, default=32,
         help="Optimiser updates per reported replay block after frozen collection.",
     )
@@ -139,9 +143,8 @@ def main(*, fixed_training_stage: str | None = None) -> None:
         choices=("strict", "root_shield"),
         default="strict",
         help=(
-            "strict retries action-mismatched particles; root_shield keeps the "
-            "public PolyEnv root actions authoritative and uses mismatch only "
-            "for belief supervision/diagnostics during ordinary MCTS training"
+            "Both modes require action-equivalent particles. root_shield also "
+            "maps the returned policy back to the public PolyEnv action list."
         ),
     )
     parser.add_argument(
@@ -758,13 +761,47 @@ def main(*, fixed_training_stage: str | None = None) -> None:
     parser.add_argument("--mcts-probe-score", type=float, default=0.55)
     parser.add_argument(
         "--mcts-probe-min-improvement", type=float, default=0.0,
-        help="Strict score margin by which search@32 must beat raw policy on the same maps",
+        help="Strict score margin by which search must beat raw policy on the same maps",
     )
     parser.add_argument("--mcts-probe-patience", type=int, default=2)
+    value_stage = parser.add_argument_group("MCTS value head training")
+    value_stage.add_argument("--mcts-value-training", action="store_true", help="Fit value before the MCTS policy preflight.")
+    value_stage.add_argument("--mcts-value-only", action="store_true", help="Run the value stage and its arena without training policy.")
+    value_stage.add_argument("--mcts-value-replay-path", type=Path, help="Base path for persistent full-game value replay.")
+    value_stage.add_argument("--mcts-value-collection-games", type=int, default=64)
+    value_stage.add_argument("--mcts-value-selection-games", type=int, default=16)
+    value_stage.add_argument("--mcts-value-arena-games", type=int, default=24)
+    value_stage.add_argument("--mcts-value-accepted-search-games", type=int, default=16)
+    value_stage.add_argument("--mcts-value-positions-per-game", type=int, default=12)
+    value_stage.add_argument("--mcts-value-leaf-roots", type=int, default=12)
+    value_stage.add_argument("--mcts-value-leaf-repeats", type=int, default=3)
+    value_stage.add_argument("--mcts-value-replay-capacity", type=int, default=16_384)
+    value_stage.add_argument("--mcts-value-updates", type=int, default=96)
+    value_stage.add_argument("--mcts-value-batch-size", type=int, default=64)
+    value_stage.add_argument("--mcts-value-learning-rate", type=float, default=0.00005)
+    value_stage.add_argument("--mcts-value-benchmark-scale", type=float, default=0.25)
+    value_stage.add_argument("--mcts-value-minimum-arena-maps", type=int, default=8)
+    value_stage.add_argument("--mcts-value-minimum-gain", type=float, default=0.02)
+    turn_reply = parser.add_argument_group("MCTS turn-reply training")
+    turn_reply.add_argument(
+        "--mcts-turn-reply", action="store_true",
+        help="Evaluate and train with turn-reply search in the MCTS stage. Requires MCTS value training.",
+    )
+    turn_reply.add_argument("--mcts-turn-reply-particles", type=int, default=1)
+    turn_reply.add_argument("--mcts-turn-reply-max-actions", type=int, default=24)
+    turn_reply.add_argument("--mcts-turn-reply-turn-interval", type=int, default=3)
+    turn_reply.add_argument("--mcts-turn-reply-visit-gap", type=float, default=0.25)
+    turn_reply.add_argument("--mcts-turn-reply-min-value-gain", type=float, default=0.05)
+    turn_reply.add_argument(
+        "--mcts-turn-reply-third-turn-max-actions", type=int, default=12,
+        help="Action limit per branch in the optional third simulated turn. Set to 0 to disable (default: 12).",
+    )
+    turn_reply.add_argument("--mcts-turn-reply-third-turn-value-gap", type=float, default=0.15)
+    turn_reply.add_argument("--mcts-turn-reply-third-turn-min-interval", type=int, default=6)
     parser.add_argument(
         "--mcts-simulation-ladder", type=_simulation_ladder,
-        default=(32, 64),
-        help="Comma-separated search curriculum; every failed rung is rolled back",
+        default=(),
+        help="Optional comma-separated search budgets. Defaults to one rung at --simulations.",
     )
     parser.add_argument("--mcts-gate-games", type=int, default=20)
     parser.add_argument("--mcts-gate-score", type=float, default=0.50)
@@ -809,11 +846,14 @@ def main(*, fixed_training_stage: str | None = None) -> None:
             "(0 disables, default: 32)"
         ),
     )
-    parser.add_argument("--belief-retries", type=int, default=4)
+    parser.add_argument("--belief-retries", type=int, default=4,
+                        help="Rejected-particle retries per recovery cycle.")
+    parser.add_argument("--belief-recovery-cycles", type=int, default=2,
+                        help="Maximum repeated recovery cycles at each held-out position.")
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument(
         "--exploration-rate", type=float, default=0.15,
-        help="Sampled candidate-turn fraction during direct population play",
+        help="Chance of a heuristic action override on raw population moves; independent of MCTS visit sampling.",
     )
     parser.add_argument("--teacher-policy-target-weight", type=float, default=0.10)
     parser.add_argument("--priority-replay-fraction", type=float, default=0.35)
@@ -827,6 +867,18 @@ def main(*, fixed_training_stage: str | None = None) -> None:
     )
     parser.add_argument("--temperature-drop-move", type=int, default=20, help="Use --late-temperature from this move onward; 0 keeps one temperature.")
     parser.add_argument("--late-temperature", type=float, default=0.0, help="MCTS visit-sampling temperature after --temperature-drop-move.")
+    parser.add_argument(
+        "--population-raw-rollout-temperature", type=float, default=0.0,
+        help="Public-policy sampling temperature on collection moves without MCTS.",
+    )
+    parser.add_argument(
+        "--mcts-post-search-exploration-rate", type=float, default=0.0,
+        help="Optional chance of a heuristic action override after MCTS visit sampling.",
+    )
+    parser.add_argument("--mcts-leaf-value-scale", type=float, default=1.0,
+                        help="Multiplier on candidate neural leaf value. Exact terminal results are unchanged.")
+    parser.add_argument("--mcts-opponent-leaf-value-scale", type=float, default=1.0,
+                        help="Independent multiplier on opponent neural leaf value.")
     parser.add_argument("--root-dirichlet-epsilon", type=float, default=0.25, help="Self-play-only root-prior noise share; 0 disables it.")
     parser.add_argument("--root-dirichlet-concentration", type=float, default=10.0, help="Total Dirichlet concentration across legal root actions.")
     parser.add_argument("--mcts-max-actions", type=int, default=1024,
@@ -843,8 +895,8 @@ def main(*, fixed_training_stage: str | None = None) -> None:
         "--mcts-min-prior-mass", type=float, default=0.0,
         help="Expand top-K until this neural prior mass is retained; 0 disables adaptive expansion.",
     )
-    parser.add_argument("--strategic-prior-weight", type=float, default=1.0)
-    parser.add_argument("--teacher-prior-weight", type=float, default=0.20)
+    parser.add_argument("--strategic-prior-weight", type=float, default=0.0)
+    parser.add_argument("--teacher-prior-weight", type=float, default=0.0)
     # A dedicated flat job must never inherit the league's MCTS-oriented CLI
     # defaults. Arguments explicitly supplied by the user are still validated
     # by ``train_promotion_league`` below.
@@ -901,7 +953,69 @@ def main(*, fixed_training_stage: str | None = None) -> None:
             flat_main_exploiter_archive_score=0.55,
             breakthrough_exploiter=True,
         )
+    if fixed_training_stage == "mcts":
+        parser.set_defaults(value_bootstrap_games=0)
     args = parser.parse_args()
+
+    mcts_turn_reply = None
+    if args.mcts_turn_reply:
+        if args.training_stage != "mcts":
+            parser.error("--mcts-turn-reply is available only in the MCTS training stage")
+        if not (args.mcts_value_training or args.mcts_value_only):
+            parser.error("--mcts-turn-reply requires --mcts-value-training or --mcts-value-only")
+        from polybot.planning.turn_reply import TurnReplyConfig
+
+        try:
+            mcts_turn_reply = TurnReplyConfig(
+                particles=args.mcts_turn_reply_particles,
+                max_rollout_actions=args.mcts_turn_reply_max_actions,
+                turn_interval=args.mcts_turn_reply_turn_interval,
+                visit_gap=args.mcts_turn_reply_visit_gap,
+                min_value_gain=args.mcts_turn_reply_min_value_gain,
+                third_turn_max_actions=args.mcts_turn_reply_third_turn_max_actions,
+                third_turn_value_gap=args.mcts_turn_reply_third_turn_value_gap,
+                third_turn_min_interval=args.mcts_turn_reply_third_turn_min_interval,
+            )
+        except ValueError as error:
+            parser.error(str(error))
+        try:
+            from PolyEnv import SelfPlayPool
+        except ImportError:
+            parser.error("install the patched PolyEnv described in integrations/README.md")
+        if not all(hasattr(SelfPlayPool, name) for name in (
+            "submit_actor_beliefs", "clear_actor_search", "step_public_into_checked",
+        )):
+            parser.error("install the patched PolyEnv described in integrations/README.md")
+
+    mcts_value_stage = None
+    if args.mcts_value_training or args.mcts_value_only:
+        if args.training_stage != "mcts":
+            parser.error("MCTS value training is available only in the MCTS training stage")
+        from polybot.training.mcts_value_stage import MCTSValueStage
+
+        try:
+            mcts_value_stage = MCTSValueStage(
+                replay_path=args.mcts_value_replay_path or (
+                    args.checkpoint_dir / f"{args.checkpoint_prefix}-mcts-value-replay.npz"
+                ),
+                value_only=args.mcts_value_only,
+                collection_games=args.mcts_value_collection_games,
+                selection_games=args.mcts_value_selection_games,
+                arena_games=args.mcts_value_arena_games,
+                accepted_search_games=args.mcts_value_accepted_search_games,
+                positions_per_game=args.mcts_value_positions_per_game,
+                leaf_roots=args.mcts_value_leaf_roots,
+                leaf_repeats=args.mcts_value_leaf_repeats,
+                replay_capacity=args.mcts_value_replay_capacity,
+                updates=args.mcts_value_updates,
+                batch_size=args.mcts_value_batch_size,
+                learning_rate=args.mcts_value_learning_rate,
+                benchmark_scale=args.mcts_value_benchmark_scale,
+                minimum_arena_maps=args.mcts_value_minimum_arena_maps,
+                minimum_gain=args.mcts_value_minimum_gain,
+            )
+        except ValueError as error:
+            parser.error(str(error))
 
     if args.flat_curriculum and args.training_stage != "flat":
         parser.error("--flat-curriculum is available only for the flat training stage")
@@ -957,6 +1071,7 @@ def main(*, fixed_training_stage: str | None = None) -> None:
         max_pending_leaves=args.max_pending_leaves,
         visible_action_history=args.visible_action_history,
         belief_retries=args.belief_retries,
+        belief_recovery_cycles=args.belief_recovery_cycles,
         belief_apprentice_path=args.belief_apprentice_path,
         belief_action_equivalence_target=(
             args.belief_action_equivalence_target
@@ -974,6 +1089,7 @@ def main(*, fixed_training_stage: str | None = None) -> None:
         population_model_paths=args.population_model,
         population_size=args.population_size,
         population_games=args.population_games,
+        population_value_target=args.population_value_target,
         population_updates_per_game=args.population_updates_per_game,
         population_optimisation_block_updates=(
             args.population_optimisation_block_updates
@@ -1323,6 +1439,10 @@ def main(*, fixed_training_stage: str | None = None) -> None:
         ),
         mcts_probe_patience=args.mcts_probe_patience,
         mcts_simulation_ladder=args.mcts_simulation_ladder,
+        mcts_leaf_value_scale=args.mcts_leaf_value_scale,
+        mcts_opponent_leaf_value_scale=args.mcts_opponent_leaf_value_scale,
+        mcts_value_stage=mcts_value_stage,
+        mcts_turn_reply=mcts_turn_reply,
         mcts_gate_games=args.mcts_gate_games,
         mcts_gate_score=args.mcts_gate_score,
         historical_games=args.historical_games,

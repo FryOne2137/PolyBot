@@ -10,7 +10,7 @@ from __future__ import annotations
 import copy
 from collections import Counter
 from hashlib import blake2b
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Callable, Dict, Mapping, Sequence
@@ -84,6 +84,7 @@ _EVALUATION_POSITION_RECOVERY_CYCLES = 2
 # stream of freshly generated maps.  A gate with this many failed pairs is
 # invalid evidence, not a reason to keep running forever.
 _MAX_EVALUATION_PAIR_REPLACEMENTS = 8
+_TURN_REPLY_TARGET_WEIGHT = 0.5
 
 
 def _mcts_leaf_wave_capacity(
@@ -1163,13 +1164,15 @@ class RoutedPoolSearch:
         minimum_envs: int,
         audit_fraction: float,
         rng: np.random.Generator,
+        eligible: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Choose a bounded, public-information subset for expensive MCTS.
 
         Entropy and top-action ambiguity are cheap uncertainty proxies.  A
         small random audit prevents the policy from avoiding search merely by
         becoming confidently wrong.  No full-map labels or belief particles
-        participate in this decision.
+        participate in this decision. An optional eligibility mask limits the
+        search budget while keeping public raw inference for all live slots.
         """
         if not 0.0 < fraction <= 1.0:
             raise ValueError("selective MCTS fraction must be in (0, 1]")
@@ -1180,12 +1183,17 @@ class RoutedPoolSearch:
         active = np.asarray(active, dtype=bool)
         if active.shape != (self.num_envs,):
             raise ValueError("active mask must have shape [num_envs]")
-        active_rows = np.flatnonzero(active).astype(np.int32)
-        policies, values = self.direct_policy_value(request, active_rows)
+        policy_rows = np.flatnonzero(active).astype(np.int32)
+        policies, values = self.direct_policy_value(request, policy_rows)
+        if eligible is None:
+            active_rows = policy_rows
+        else:
+            eligible = np.asarray(eligible, dtype=bool)
+            if eligible.shape != active.shape:
+                raise ValueError("eligibility mask must have shape [num_envs]")
+            active_rows = policy_rows[eligible[policy_rows]]
         selected = np.zeros(self.num_envs, dtype=bool)
-        if active_rows.size == 0:
-            return selected, policies, values
-        if fraction >= 1.0:
+        if fraction >= 1.0 or active_rows.size == 0:
             selected[active_rows] = True
         else:
             action_mask = np.asarray(request["action_mask"], dtype=bool)
@@ -1283,7 +1291,7 @@ class RoutedPoolSearch:
 
         entropy_by_row = np.zeros(self.num_envs, dtype=np.float64)
         action_mask = np.asarray(request["action_mask"], dtype=bool)
-        for env in active_rows:
+        for env in policy_rows:
             count = int(action_mask[env].sum())
             if count > 1:
                 p = policies[env, :count]
@@ -2234,6 +2242,7 @@ def evaluate_matches_pool(
     model_a_label: str = "model A",
     model_b_label: str = "model B",
     turn_reply: TurnReplyConfig | None = None,
+    turn_reply_value_scale: float = 1.0,
 ) -> Dict[str, Any]:
     """Run deterministic paired evaluation on a supplied or generated map set.
 
@@ -2280,6 +2289,8 @@ def evaluate_matches_pool(
         raise ValueError("decision collection requires a raw model B and fixed pairs")
     if turn_reply is not None and (not model_a_uses_mcts or model_b_uses_mcts or replace_failed_pairs):
         raise ValueError("turn-reply evaluation requires MCTS model A, raw model B and fixed pairs")
+    if not 0.0 <= turn_reply_value_scale <= 1.0:
+        raise ValueError("turn_reply_value_scale must be in [0, 1]")
     fixed_map_seeds = None
     if map_seeds is not None:
         fixed_map_seeds = np.asarray(map_seeds, dtype=np.uint32)
@@ -2322,6 +2333,8 @@ def evaluate_matches_pool(
         "mcts_belief_recovery_cycles": float(belief_recovery_cycles),
         "mcts_prior_scale": float(prior_scale),
     }
+    if turn_reply is not None:
+        totals["turn_reply_value_scale"] = turn_reply_value_scale
     scores: list[float] = []
     completed_game_rows: list[Dict[str, Any]] = []
     routing = SearchCounters()
@@ -2378,7 +2391,10 @@ def evaluate_matches_pool(
 
                 if search._native_actor_submit is None:
                     raise RuntimeError("turn-reply evaluation requires actor-only PolyEnv from integrations/README.md")
-                reply = MCTSTurnReply((model_a, model_b), search.device, training, seeds, turn_reply, visible_action_history)
+                reply = MCTSTurnReply(
+                    (model_a, model_b), search.device, training, seeds, turn_reply, visible_action_history,
+                    value_scale=turn_reply_value_scale,
+                )
             request = search.reset(seeds, assignments)
             done = np.zeros(count, dtype=bool)
             moves = np.zeros(count, dtype=np.int32)
@@ -2727,6 +2743,8 @@ def train_population_pool(
     belief_action_mode: str = "strict",
     leaf_value_scale: float = 1.0,
     opponent_leaf_value_scale: float | None = None,
+    turn_reply: TurnReplyConfig | None = None,
+    turn_reply_value_scale: float = 1.0,
     max_envs: int = 128,
     game_callback: GameCallback | None = None,
     reserved_seeds: Sequence[int] = (),
@@ -2745,6 +2763,10 @@ def train_population_pool(
     ``raw_policy_only`` uses the raw policy for both players and masks policy
     loss for every collected move. Combined with ``value_belief_heads_only``
     it is a safe value/belief bootstrap before MCTS is allowed to teach policy.
+
+    ``turn_reply`` can refine the greedy search choice at eligible candidate
+    turn starts. A changed action adds a paired-rollout preference to its
+    replay target while preserving the original native visit counts.
     """
     if games < 0 or updates_per_game < 0 or extra_replay_updates < 0:
         raise ValueError("games, updates_per_game and extra_replay_updates must not be negative")
@@ -2818,6 +2840,10 @@ def train_population_pool(
         raise ValueError("selective_mcts_audit_fraction must be in [0, 1]")
     if belief_only and value_belief_heads_only:
         raise ValueError("belief_only and value_belief_heads_only are exclusive")
+    if turn_reply is not None and (raw_policy_only or belief_only or value_belief_heads_only):
+        raise ValueError("turn-reply collection requires policy training with MCTS")
+    if not 0.0 <= turn_reply_value_scale <= 1.0:
+        raise ValueError("turn_reply_value_scale must be in [0, 1]")
     if anchor_model is candidate:
         raise ValueError("anchor_model must be a frozen copy, not the trainable candidate")
     if training.max_replay_epochs <= 0.0:
@@ -2884,6 +2910,11 @@ def train_population_pool(
             "belief_action_mode": belief_action_mode,
             "leaf_value_scale": leaf_value_scale,
             "opponent_leaf_value_scale": opponent_leaf_value_scale,
+            **({
+                "turn_reply": asdict(turn_reply),
+                "turn_reply_value_scale": turn_reply_value_scale,
+                "turn_reply_policy_target_weight": _TURN_REPLY_TARGET_WEIGHT,
+            } if turn_reply is not None else {}),
         },
     )
     candidate.to(device)
@@ -2995,6 +3026,8 @@ def train_population_pool(
         for _ in frozen
     ]
     routing = SearchCounters()
+    turn_reply_stats: Counter[str] = Counter()
+    turn_reply_policy_targets = 0
     recovery_seed_cursor = 0
     recovery_seed_history: set[int] = set()
     reanalysis_saved = 0
@@ -3336,6 +3369,16 @@ def train_population_pool(
                     training.engine_action_constraint_weight > 0.0
                 ),
             )
+            reply = None
+            if turn_reply is not None:
+                from ..evaluation.turn_reply import MCTSTurnReply
+
+                if search._native_actor_submit is None:
+                    raise RuntimeError("turn-reply collection requires actor-only PolyEnv from integrations/README.md")
+                reply = MCTSTurnReply(
+                    (candidate, *frozen), device, training, seeds, turn_reply, visible_action_history,
+                    value_scale=turn_reply_value_scale, opponent_agents=opponent_indices + 1,
+                )
             request = search.reset(seeds, assignments)
             pending: list[tuple[TrainingExample | None, int, float] | None] = [None] * count
             trajectories: list[list[Transition]] = [[] for _ in range(count)]
@@ -3402,7 +3445,8 @@ def train_population_pool(
                 if not active.any():
                     break
                 curriculum = max(0.0, 1.0 - completed_count / max(1, games))
-                mcts_mask = active.copy()
+                root_agents = np.asarray(request["agent_id"], dtype=np.int32)
+                mcts_mask = active & (root_agents == 0) if reply is not None else active.copy()
                 direct_policy = None
                 direct_value = None
                 if raw_policy_only:
@@ -3419,7 +3463,9 @@ def train_population_pool(
                         minimum_envs=selective_mcts_minimum_envs,
                         audit_fraction=selective_mcts_audit_fraction,
                         rng=selection_rng,
+                        **({"eligible": mcts_mask} if reply is not None else {}),
                     )
+                accepted_worlds = [] if reply is not None else None
                 try:
                     root = search.search(
                         request,
@@ -3438,6 +3484,7 @@ def train_population_pool(
                         direct_value=direct_value,
                         raw_policy_only=raw_policy_only,
                         moves_played=moves if raw_policy_only else None,
+                        **({"on_submitted_beliefs": accepted_worlds.append} if accepted_worlds is not None else {}),
                     )
                 except BeliefRecoveryRequired as error:
                     reset_rows, active_reset_rows, inactive_reset_rows = partition_recovery_envs(
@@ -3486,6 +3533,8 @@ def train_population_pool(
                         np.ascontiguousarray(assignments[reset_rows], dtype=np.int32),
                         request,
                     )
+                    if reply is not None:
+                        reply.reset_slots(reset_rows, new_seeds)
                     run.log(
                         belief_recovery_event=1,
                         belief_slot_resets=search.counters.belief_slot_resets,
@@ -3528,32 +3577,72 @@ def train_population_pool(
                     ))
                     for env in range(count)
                 ]
+                temperatures = np.where(
+                    mcts_mask, [self_play_temperature(mcts, int(move)) for move in moves],
+                    mcts.raw_rollout_temperature,
+                )
+                exploration_rates = exploration_schedule * np.where(
+                    mcts_mask, mcts.post_search_exploration_rate, training.exploration_rate,
+                )
+                if reply is not None:
+                    opponent_turns = root_agents != 0
+                    temperatures[opponent_turns] = 0.0
+                    exploration_rates[opponent_turns] = 0.0
                 action_rows = _sample_active_rows(
                     root,
                     request,
                     active_rows,
                     move_rngs,
-                    temperature=np.where(
-                        mcts_mask,
-                        [self_play_temperature(mcts, int(move)) for move in moves],
-                        mcts.raw_rollout_temperature,
-                    ),
-                    exploration_rate=exploration_schedule * np.where(
-                        mcts_mask, mcts.post_search_exploration_rate, training.exploration_rate,
-                    ),
+                    temperature=temperatures,
+                    exploration_rate=exploration_rates,
                 )
-                root_agents = np.asarray(request["agent_id"], dtype=np.int32)
                 candidate_rows = active_rows[root_agents[active_rows] == 0]
                 examples_by_env: dict[int, TrainingExample] = {}
-                if candidate_rows.size:
+                refined_targets: dict[int, int] = {}
+                if candidate_rows.size or reply is not None:
                     candidate_request = _slice_rows(request, candidate_rows)
                     candidate_root = _slice_rows(root, candidate_rows)
                     scheduled_mcts = mcts_mask[candidate_rows]
                     visit_targets, searched = _population_visit_targets(
                         candidate_request, candidate_root, scheduled_mcts
                     )
+                if reply is not None:
+                    started = perf_counter()
+                    eligible = np.zeros(count, dtype=bool)
+                    eligible[candidate_rows] = searched
+                    probabilities = np.asarray(root["policy"])
+                    supported = (
+                        np.asarray(root["action_mask"], dtype=bool)
+                        & np.isfinite(probabilities) & (probabilities > 0) & (root["visit_count"] > 0)
+                    )
+                    greedy_rows = np.where(supported, probabilities, -np.inf).argmax(axis=1)
+                    refined_rows = greedy_rows.copy()
+                    reply.refine(
+                        request, root, active, refined_rows, accepted_worlds[-1] if accepted_worlds else None,
+                        eligible=eligible, action_support=supported,
+                    )
+                    for local in np.flatnonzero(searched & (refined_rows[candidate_rows] != greedy_rows[candidate_rows])):
+                        env = int(candidate_rows[local])
+                        new_row = refined_rows[env]
+                        action_id = root["action_id"][env, new_row]
+                        positions = np.flatnonzero(
+                            (candidate_request["action_id"][local] == action_id) & (visit_targets[local] > 0)
+                        )
+                        if positions.size == 1:
+                            action_rows[env] = new_row
+                            refined_targets[env] = int(positions[0])
+                    reply.stats["refinement_seconds"] += perf_counter() - started
+                if candidate_rows.size:
                     invalid_search_targets += int((scheduled_mcts & ~searched).sum())
-                    candidate_root["policy"] = visit_targets
+                    if refined_targets:
+                        policy_targets = visit_targets.copy()
+                        for local, env in enumerate(candidate_rows):
+                            if env in refined_targets:
+                                policy_targets[local] *= 1.0 - _TURN_REPLY_TARGET_WEIGHT
+                                policy_targets[local, refined_targets[env]] += _TURN_REPLY_TARGET_WEIGHT
+                        candidate_root["policy"] = policy_targets
+                    else:
+                        candidate_root["policy"] = visit_targets
                     legal = np.asarray(candidate_request["action_mask"], dtype=bool)
                     state_ids = np.asarray(request["state_id"], dtype=np.uint64)
                     belief_targets = np.asarray(
@@ -3618,6 +3707,12 @@ def train_population_pool(
                     root_values = np.asarray(root["root_value"], dtype=np.float32)
                     for env, example, has_teacher in zip(candidate_rows, candidate_examples, searched):
                         example.map_seed = int(seeds[int(env)])
+                        refined = env in refined_targets
+                        if refined:
+                            # Keep the new teacher label under critical-only
+                            # replay. Ordinary native reanalysis cannot reproduce it.
+                            example.critical_priority = True
+                            turn_reply_policy_targets += 1
                         if has_teacher and critical_only and not example.critical_priority:
                             noncritical_policy_targets_masked += 1
                         if not has_teacher or (critical_only and not example.critical_priority):
@@ -3626,7 +3721,7 @@ def train_population_pool(
                             fresh_policy_targets += 1
                         example.bootstrap_value = float(root_values[env])
                         examples_by_env[int(env)] = example
-                        if example.critical_priority and reanalysis_store is not None:
+                        if example.critical_priority and reanalysis_store is not None and not refined:
                             legal_ids = request["action_id"][env, request["action_mask"][env].astype(bool)]
                             critical_positions[int(env)][id(example)] = ReanalysePosition(
                                 example=example,
@@ -3642,11 +3737,15 @@ def train_population_pool(
                                 opponent_fingerprint=opponent_fingerprints[int(opponent_indices[env])],
                             )
                     decisions += len(candidate_examples)
-                rewards = (
-                    np.zeros(active_rows.size, dtype=np.float32)
-                    if value_target_training.shaping_target_weight == 0.0
-                    else _dense_shaped_rewards(request, active_rows, action_rows)
-                )
+                if value_target_training.shaping_target_weight == 0.0:
+                    rewards = np.zeros(active_rows.size, dtype=np.float32)
+                else:
+                    reward_rows = action_rows
+                    if refined_targets:
+                        reward_rows = action_rows.copy()
+                        for env, public_row in refined_targets.items():
+                            reward_rows[env] = public_row
+                    rewards = _dense_shaped_rewards(request, active_rows, reward_rows)
                 for offset, env in enumerate(active_rows):
                     example = examples_by_env.get(int(env))
                     if example is not None:
@@ -3656,10 +3755,17 @@ def train_population_pool(
                 actions[active_rows] = np.asarray(root["action_id"], dtype=np.int32)[
                     active_rows, action_rows[active_rows]
                 ]
+                if reply is not None:
+                    previous_actors = actors.copy()
                 if raw_policy_only:
                     search.step_public_policy(actions, root["state_id"], request)
                 else:
                     search.pool.step_into_checked(actions, root["state_id"], request)
+                if reply is not None:
+                    started = perf_counter()
+                    played = active & np.asarray(request["action_valid"], dtype=bool)
+                    reply.advance({"to_play": previous_actors}, actions, played)
+                    reply.stats["mirror_seconds"] += perf_counter() - started
                 for env in active_rows:
                     action_prefixes[int(env)].append(int(actions[int(env)]))
                 moves[active] += 1
@@ -3773,6 +3879,13 @@ def train_population_pool(
                     **losses[-1],
                 )
             routing.add(search.counters)
+            if reply is not None:
+                turn_reply_stats.update(reply.stats)
+                run.log(
+                    completed_games=completed_count,
+                    turn_reply_policy_targets=turn_reply_policy_targets,
+                    **{f"turn_reply_{name}": value for name, value in turn_reply_stats.items()},
+                )
 
     record_event(
         "collect_complete",
@@ -3973,6 +4086,11 @@ def train_population_pool(
         "mcts_random_actions": float(mcts.search_random_actions),
     }
     summary.update(_action_pruning_metrics(routing))
+    if turn_reply is not None:
+        summary["population_pool_turn_reply_value_scale"] = turn_reply_value_scale
+        summary["population_pool_turn_reply_policy_target_weight"] = _TURN_REPLY_TARGET_WEIGHT
+        summary["population_pool_turn_reply_policy_targets"] = float(turn_reply_policy_targets)
+        summary.update({f"population_pool_turn_reply_{name}": value for name, value in turn_reply_stats.items()})
     if raw_policy_only:
         counts = routing.belief_particle_diagnostics
         summary.update({f"belief_sampled_{name}": float(count) for name, count in counts.items()})

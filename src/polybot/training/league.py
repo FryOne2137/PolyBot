@@ -8,7 +8,7 @@ import hashlib
 from collections import deque
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Dict, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Dict, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -39,6 +39,10 @@ from .vector_population import (
     evaluate_direct_population_matches,
     train_direct_population_curriculum,
 )
+
+if TYPE_CHECKING:
+    from ..planning.turn_reply import TurnReplyConfig
+    from .mcts_value_stage import MCTSValueStage
 
 
 _MAX_SEED = 2**31 - 1
@@ -95,10 +99,11 @@ def _belief_validation_signature(
 ) -> dict[str, Any]:
     """Describe every setting that changes a belief held-out measurement."""
     return {
-        "collector": "public_raw_without_belief_recovery",
-        "particle_sampler": "hidden_units_exclude_observer_reserve_referenced_cities",
+        "collector": "public_raw_against_frozen_champion_v2",
+        "particle_sampler": "actor_only_seeded_particles_v1",
         "map_size": int(training.map_size),
         "map_type": str(training.map_type),
+        "player_tribes": list(training.player_tribes),
         "particles": int(mcts.particles),
         "belief_particle_temperature": float(mcts.belief_particle_temperature),
         "belief_retries": int(belief_retries),
@@ -110,6 +115,7 @@ def _belief_validation_signature(
         # policy must not certify a model that will be admitted under a much
         # more exploratory data-generation regime.
         "exploration_rate": float(training.exploration_rate),
+        "raw_rollout_temperature": float(mcts.raw_rollout_temperature),
         "mcts_temperature": float(mcts.temperature),
         "root_dirichlet_epsilon": float(mcts.root_dirichlet_epsilon),
         "root_dirichlet_concentration": float(mcts.root_dirichlet_concentration),
@@ -944,6 +950,12 @@ def train_promotion_league(
     mcts_probe_minimum_improvement: float = 0.0,
     mcts_probe_patience: int = 2,
     mcts_simulation_ladder: Sequence[int] = (),
+    mcts_leaf_value_scale: float = 1.0,
+    mcts_opponent_leaf_value_scale: float = 1.0,
+    belief_recovery_cycles: int = 2,
+    population_value_target: str = "terminal",
+    mcts_value_stage: MCTSValueStage | None = None,
+    mcts_turn_reply: TurnReplyConfig | None = None,
     mcts_gate_games: int = 20,
     mcts_gate_score: float = 0.50,
     run: TrainingRun | None = None,
@@ -1014,6 +1026,10 @@ def train_promotion_league(
         raise ValueError("champion_mode must be 'flat', 'mcts' or 'auto'")
     if training_stage not in {"auto", "flat", "belief", "mcts"}:
         raise ValueError("training_stage must be 'auto', 'flat', 'belief' or 'mcts'")
+    if mcts_value_stage is not None and training_stage != "mcts":
+        raise ValueError("the MCTS value stage is available only in the MCTS trainer")
+    if mcts_turn_reply is not None and (training_stage != "mcts" or mcts_value_stage is None):
+        raise ValueError("MCTS turn-reply training requires the MCTS value stage")
     if training_stage in {"belief", "mcts"} and champion_mode != "mcts":
         raise ValueError(
             "--training-stage belief/mcts requires --champion-mode mcts"
@@ -1418,12 +1434,23 @@ def train_promotion_league(
             "population_belief_search_mode must be 'strict' or 'root_shield'"
         )
     ladder = tuple(int(value) for value in mcts_simulation_ladder)
+    if not all(0.0 <= scale <= 1.0 for scale in (mcts_leaf_value_scale, mcts_opponent_leaf_value_scale)):
+        raise ValueError("MCTS leaf value scales must be in [0, 1]")
+    mcts_value_options = {
+        "leaf_value_scale": mcts_leaf_value_scale,
+        "opponent_leaf_value_scale": mcts_opponent_leaf_value_scale,
+    }
+    if belief_recovery_cycles < 1:
+        raise ValueError("belief_recovery_cycles must be positive")
+    mcts_evaluation_options = dict(
+        mcts_value_options, belief_recovery_cycles=belief_recovery_cycles, prior_scale=1.0,
+    )
     if any(value < 1 for value in ladder) or tuple(sorted(set(ladder))) != ladder:
         raise ValueError("mcts_simulation_ladder must be strictly increasing")
     # Belief calibration is raw-policy data collection, not an MCTS
     # curriculum.  Splitting its game budget across the search ladder and
-    # breaking after the first rung silently discarded half the requested
-    # examples (96 requested games became 48 with the default 32,64 ladder).
+    # breaking after the first rung would silently discard part of the
+    # requested games when an explicit multi-rung ladder is supplied.
     population_rungs = (
         (int(mcts.simulations),)
         if training_stage == "belief" and population_games
@@ -1477,12 +1504,7 @@ def train_promotion_league(
     resolved_evaluation_seed = _offset_seed(evaluation_seed, 0)
     device = select_device(training.device)
     run = run or TrainingRun.create("runs", "league")
-    evaluation_mcts = replace(
-        mcts,
-        temperature=0.0,
-        strategic_prior_weight=0.0,
-        teacher_prior_weight=0.0,
-    )
+    evaluation_mcts = replace(mcts, temperature=0.0)
     league_config: Dict[str, Any] = {
         "training": training,
         "mcts": mcts,
@@ -1771,6 +1793,14 @@ def train_promotion_league(
         ),
         "mcts_probe_patience": mcts_probe_patience,
         "mcts_simulation_ladder": list(ladder),
+        "mcts_effective_simulations": list(population_rungs),
+        "mcts_effective_game_allocations": list(population_game_allocations),
+        "mcts_leaf_value_scale": mcts_leaf_value_scale,
+        "mcts_opponent_leaf_value_scale": mcts_opponent_leaf_value_scale,
+        "mcts_value_stage": mcts_value_stage,
+        "mcts_turn_reply": mcts_turn_reply,
+        "belief_recovery_cycles": belief_recovery_cycles,
+        "population_value_target": population_value_target,
         "population_game_allocations": list(population_game_allocations),
         "mcts_gate_games": mcts_gate_games,
         "mcts_gate_score": mcts_gate_score,
@@ -1784,6 +1814,7 @@ def train_promotion_league(
     last_candidate_score = 0.0
     last_population_score = 0.0
     last_training: Dict[str, Any] = {}
+    last_mcts_value: Dict[str, Any] = {}
     current_round_id: list[int | None] = [None]
     # This archive deliberately contains only complete-game value labels from
     # the main flat lineage.  It survives population blocks and league rounds
@@ -1872,6 +1903,9 @@ def train_promotion_league(
 
         try:
             for round_index in range(1, rounds + 1):
+                mcts_value_options["leaf_value_scale"] = mcts_leaf_value_scale
+                mcts_evaluation_options["leaf_value_scale"] = mcts_leaf_value_scale
+                turn_reply_options: Dict[str, Any] = {}
                 round_training = replace(
                     training,
                     seed=_offset_seed(training.seed, (round_index - 1) * round_seed_stride),
@@ -1890,6 +1924,7 @@ def train_promotion_league(
                 current_round_id[0] = round_id
                 candidate_id: int | None = None
                 round_training_summary: Dict[str, Any] = {}
+                mcts_belief_gate_error: BeliefQualityError | None = None
                 try:
                     print(
                         f"league round {round_index}/{rounds} | champion: {champion_path} | "
@@ -1941,6 +1976,14 @@ def train_promotion_league(
                     champion_fingerprint = _checkpoint_fingerprint(champion_path)
                     apprentice_fingerprint = _checkpoint_fingerprint(
                         belief_apprentice_path
+                    )
+                    champion_belief_path = champion_path.with_suffix(champion_path.suffix + ".json")
+                    champion_belief_state = _load_belief_apprentice_state(champion_belief_path)
+                    champion_owns_calibration = (
+                        champion_belief_state.get("stage") == "mcts_promoted"
+                        and champion_fingerprint is not None
+                        and champion_belief_state.get("champion_fingerprint") == champion_fingerprint
+                        and champion_belief_state.get("apprentice_fingerprint") == champion_fingerprint
                     )
                     belief_validation_signature = _belief_validation_signature(
                         round_training,
@@ -2081,6 +2124,90 @@ def train_promotion_league(
                         if continue_mcts_challenger
                         else apprentice_rejection_rate
                     )
+                    validation_checkpoint = None
+                    validation_marker = None
+                    validation_state: Mapping[str, Any] = {}
+                    if continue_mcts_challenger and challenger_matches_champion:
+                        validation_checkpoint = previous_challenger_path
+                        validation_marker = challenger_state_path
+                        validation_state = challenger_belief_state
+                    elif not continue_mcts_challenger and apprentice_matches_champion:
+                        validation_checkpoint = belief_apprentice_path
+                        validation_marker = belief_apprentice_state_path
+                        validation_state = belief_apprentice_state
+                    elif not continue_mcts_challenger and champion_owns_calibration:
+                        validation_checkpoint = champion_path
+                        validation_marker = champion_belief_path
+                        validation_state = champion_belief_state
+                        active_belief_matches_champion = True
+                        active_belief_validation_matches = (
+                            int(validation_state.get("held_out_games", 0)) > 0
+                            and validation_state.get("validation_signature") == belief_validation_signature
+                        )
+                        active_belief_checked_particles = int(validation_state.get("checked_particles", 0))
+                        active_belief_rejection_rate = float(validation_state.get("rejection_rate", 1.0))
+                        active_belief_meets_current_gate = (
+                            active_belief_validation_matches
+                            and active_belief_checked_particles >= belief_action_equivalence_min_particles
+                            and active_belief_rejection_rate <= belief_action_equivalence_target
+                        )
+                    if (
+                        round_champion_mode == "mcts"
+                        and training_stage in {"auto", "mcts"}
+                        and not (mcts_value_stage and mcts_value_stage.value_only)
+                        and validation_checkpoint is not None
+                        and validation_marker is not None
+                        and not active_belief_validation_matches
+                        and belief_calibration_eval_games > 0
+                    ):
+                        validation_candidate, validation_model_config = load_model(validation_checkpoint, device)
+                        validation_opponent, _ = load_model(champion_path, device)
+                        held_out = train_population_pool(
+                            replace(
+                                round_training,
+                                seed=_offset_seed(resolved_evaluation_seed, 17_000_003),
+                                policy_weight=0.0,
+                                value_weight=0.0,
+                            ),
+                            validation_model_config,
+                            mcts,
+                            games=belief_calibration_eval_games,
+                            updates_per_game=0,
+                            candidate=validation_candidate,
+                            opponent_models=(validation_opponent,),
+                            opponent_weights=(1.0,),
+                            belief_only=True,
+                            raw_policy_only=True,
+                            offline_collection=True,
+                            num_threads=population_workers,
+                            max_pending_leaves=max_pending_leaves,
+                            visible_action_history=visible_action_history,
+                            belief_retries=belief_retries,
+                            max_envs=min(num_envs, population_max_envs),
+                            run=run.child(f"round_{round_index:03d}/resume_belief_held_out"),
+                        )
+                        del validation_candidate, validation_opponent
+                        active_belief_checked_particles = int(
+                            held_out.get("belief_action_equivalence_checked_particles", 0)
+                        )
+                        rejected_particles = int(
+                            held_out.get("belief_action_equivalence_rejected_particles", 0)
+                        )
+                        active_belief_rejection_rate = rejected_particles / max(1, active_belief_checked_particles)
+                        active_belief_validation_matches = True
+                        active_belief_meets_current_gate = (
+                            active_belief_checked_particles >= belief_action_equivalence_min_particles
+                            and active_belief_rejection_rate <= belief_action_equivalence_target
+                        )
+                        _save_belief_apprentice_state(validation_marker, {
+                            **validation_state,
+                            "validation_signature": belief_validation_signature,
+                            "held_out_games": belief_calibration_eval_games,
+                            "checked_particles": active_belief_checked_particles,
+                            "rejected_particles": rejected_particles,
+                            "rejection_rate": active_belief_rejection_rate,
+                            "ready": active_belief_meets_current_gate,
+                        })
                     # An MCTS-only invalid evaluation is evidence about the
                     # hidden-world path, not a defeat of the raw policy.  A
                     # fresh apprentice can safely return to supervised belief
@@ -2164,7 +2291,7 @@ def train_promotion_league(
                             active_belief_matches_champion
                             and active_belief_meets_current_gate
                         ):
-                            raise BeliefQualityError(
+                            mcts_belief_gate_error = BeliefQualityError(
                                 "MCTS-only training requires an accepted belief "
                                 "checkpoint for this exact champion. Run the belief "
                                 "stage until held-out action mismatch reaches the gate.",
@@ -2186,6 +2313,8 @@ def train_promotion_league(
                                     ),
                                 },
                             )
+                            if mcts_value_stage is None:
+                                raise mcts_belief_gate_error
                         belief_calibration_required = False
                     else:
                         belief_calibration_required = (
@@ -2214,7 +2343,10 @@ def train_promotion_league(
                         previous_challenger_path
                         if continue_mcts_challenger
                         else belief_apprentice_path
-                        if round_champion_mode == "mcts" and apprentice_matches_champion
+                        if round_champion_mode == "mcts" and (
+                            apprentice_matches_champion
+                            or (mcts_value_stage is not None and belief_apprentice_path.is_file())
+                        )
                         else (
                             champion_path
                             if fresh_branch_round
@@ -2538,6 +2670,70 @@ def train_promotion_league(
                         raise ValueError(
                             "direct population seed overlaps held-out evaluation maps"
                         )
+                    if mcts_value_stage is not None:
+                        from .mcts_value_stage import run_mcts_value_stage
+
+                        last_mcts_value = run_mcts_value_stage(
+                            candidate, champion, model_config, round_training, evaluation_mcts,
+                            mcts_value_stage,
+                            evaluation_seed=round_evaluation_seed,
+                            league_evaluation_maps=evaluation_map_seeds,
+                            league_training_maps=known_training_map_seeds,
+                            checkpoint_dir=checkpoint_dir,
+                            checkpoint_prefix=checkpoint_prefix,
+                            opponent_value_scale=mcts_opponent_leaf_value_scale,
+                            num_envs=min(num_envs, population_max_envs),
+                            num_threads=population_workers,
+                            visible_action_history=visible_action_history,
+                            max_pending_leaves=max_pending_leaves,
+                            belief_retries=belief_retries,
+                            belief_recovery_cycles=belief_recovery_cycles,
+                            **({"turn_reply": mcts_turn_reply, "belief_action_mode": population_belief_search_mode}
+                               if mcts_turn_reply is not None else {}),
+                            run=run.child(f"round_{round_index:03d}/mcts_value"),
+                        )
+                        round_training_summary["mcts_value"] = last_mcts_value
+                        fit = last_mcts_value.get("fit") or {}
+                        print(
+                            "league MCTS value | "
+                            f"updates={int(fit.get('updates', 0))} | "
+                            f"accepted={int(last_mcts_value['accepted'])} | "
+                            f"reason={last_mcts_value['reason']}",
+                            flush=True,
+                        )
+                        arena_scores = (last_mcts_value.get("arena") or {}).get("paired_scores", {})
+                        if all(arena_scores.get(arm) is not None for arm in ("old", "new", "zero")):
+                            print(
+                                "league MCTS value arena | "
+                                + " | ".join(f"{arm}={arena_scores[arm]:.4f}" for arm in ("old", "new", "zero")),
+                                flush=True,
+                            )
+                        if mcts_value_stage.value_only:
+                            database.finalise_candidate(candidate_id, promoted_path=None)
+                            database.finish_round(round_id, champion_id, False, round_training_summary, {
+                                "promoted": 0.0, "valid": 1.0, "reason": "mcts_value_only",
+                                "mcts_preflight_performed": 0.0, "mcts_started": 0.0,
+                                "mcts_value_accepted": float(last_mcts_value["accepted"]),
+                            })
+                            database.flush()
+                            last_training = dict(round_training_summary)
+                            del candidate, champion
+                            continue
+                        evaluation_map_seeds.update(last_mcts_value["reserved_map_seeds"])
+                        known_training_map_seeds.update(last_mcts_value["training_map_seeds"])
+                        if evaluation_map_seeds & known_training_map_seeds:
+                            raise ValueError("the MCTS value stage and league use overlapping training and evaluation maps")
+                        active_value_scale = last_mcts_value["active_scale"]
+                        if active_value_scale is not None or mcts_turn_reply is not None:
+                            mcts_value_options["leaf_value_scale"] = active_value_scale or 0.0
+                            mcts_evaluation_options["leaf_value_scale"] = active_value_scale or 0.0
+                        if mcts_turn_reply is not None:
+                            turn_reply_options = {
+                                "turn_reply": mcts_turn_reply,
+                                "turn_reply_value_scale": float(active_value_scale is not None),
+                            }
+                    if mcts_belief_gate_error is not None:
+                        raise mcts_belief_gate_error
                     print(
                         "league population | "
                         + ", ".join(
@@ -3949,10 +4145,14 @@ def train_promotion_league(
                                 max_pending_leaves=max_pending_leaves,
                                 visible_action_history=visible_action_history,
                                 belief_retries=belief_retries,
+                                model_b_uses_mcts=False,
+                                map_seeds=raw_probe["evaluated_map_seeds"],
+                                replace_failed_pairs=False,
                                 excluded_map_seeds=known_training_map_seeds,
                                 max_envs=min(num_envs, mcts_probe_games),
                                 model_a_label=candidate_evaluation_label,
                                 model_b_label=champion_path.stem,
+                                **mcts_evaluation_options,
                             )
                             database.finish_evaluation_unrated(
                                 search_probe_id, search_probe
@@ -3976,7 +4176,7 @@ def train_promotion_league(
                             search_probe_score,
                             minimum_search_score=mcts_probe_score,
                             minimum_improvement=mcts_probe_minimum_improvement,
-                            valid=bool(search_probe.get("valid", 1.0)),
+                            valid=bool(search_probe.get("valid", 1.0) and raw_probe.get("valid", 1.0)),
                         )
                         flat_distillation_summary = {
                             "enabled": 1.0,
@@ -4748,6 +4948,7 @@ def train_promotion_league(
                                         game_callback=record_search_probe_game,
                                         model_a_label=candidate_evaluation_label,
                                         model_b_label=champion_path.stem,
+                                        **mcts_evaluation_options,
                                     )
                             except (
                                 BeliefQualityError,
@@ -5250,6 +5451,7 @@ def train_promotion_league(
                                 max_envs=min(num_envs, population_max_envs),
                                 model_a_label=candidate_evaluation_label,
                                 model_b_label=champion_path.stem,
+                                **mcts_evaluation_options,
                             )
                         else:
                             search_probe = {
@@ -5390,6 +5592,7 @@ def train_promotion_league(
                                 ),
                                 candidate_label=candidate_evaluation_label,
                                 opponent_labels=population_evaluation_labels,
+                                visible_action_history=visible_action_history,
                                 num_threads=num_threads,
                                 max_actions=mcts.native_max_actions,
                             )
@@ -5398,10 +5601,6 @@ def train_promotion_league(
                         population_summary["raw_population_baseline"] = raw_population_baseline
                         best_raw_policy_score = float(raw_population_baseline["model_a_score"])
                         best_raw_worst_score = float(raw_population_baseline["worst_score"])
-                        best_raw_city_capture_rate = float(
-                            raw_population_baseline["model_a_city_captures_per_game"]
-                        )
-                        best_raw_completion_rate = float(raw_population_baseline["completion_rate"])
                     if population_games or (
                         belief_calibration_required
                         and _belief_calibration_can_run(
@@ -5561,28 +5760,30 @@ def train_promotion_league(
                                             population_belief_search_mode
                                         ),
                                         model_b_uses_mcts=False,
+                                        replace_failed_pairs=False,
                                         excluded_map_seeds=known_training_map_seeds,
                                         max_envs=min(
                                             num_envs, population_max_envs
                                         ),
                                         model_a_label=candidate_evaluation_label,
                                         model_b_label=champion_path.stem,
+                                        **mcts_evaluation_options,
+                                        **turn_reply_options,
                                     )
-                                    # Recovery may replace an action-incompatible
-                                    # map pair.  Measure the raw policy on the
-                                    # exact final map schedule, not on the
-                                    # abandoned original pair.
                                     if bool(search_preflight.get("valid", 1.0)):
-                                        raw_preflight = evaluate_direct_matches(
+                                        raw_preflight = evaluate_matches_pool(
                                             candidate,
                                             champion,
-                                            device,
                                             replace(
                                                 rung_training,
                                                 seed=mcts_probe_seed,
                                                 max_moves=direct_gate_max_moves,
                                             ),
+                                            evaluation_mcts,
                                             mcts_probe_games,
+                                            model_a_uses_mcts=False,
+                                            model_b_uses_mcts=False,
+                                            replace_failed_pairs=False,
                                             map_seeds=search_preflight[
                                                 "evaluated_map_seeds"
                                             ],
@@ -5590,7 +5791,7 @@ def train_promotion_league(
                                             model_b_label=champion_path.stem,
                                             visible_action_history=visible_action_history,
                                             num_threads=num_threads,
-                                            max_actions=mcts.native_max_actions,
+                                            max_envs=min(num_envs, population_max_envs),
                                         )
                                     else:
                                         raw_preflight = dict(search_preflight)
@@ -5617,7 +5818,10 @@ def train_promotion_league(
                                 passed_preflight = _mcts_probe_passed(
                                     raw_preflight_score,
                                     search_preflight_score,
-                                    minimum_search_score=mcts_probe_score,
+                                    # This admits a useful teacher for the
+                                    # current policy. Absolute strength is
+                                    # evaluated separately after training.
+                                    minimum_search_score=0.0,
                                     minimum_improvement=(
                                         mcts_probe_minimum_improvement
                                     ),
@@ -5926,6 +6130,9 @@ def train_promotion_league(
                                 # Measure particle mismatches on the games
                                 # actually played by the public raw policy.
                                 raw_policy_only=belief_calibration_required,
+                                value_target_kind=population_value_target,
+                                **mcts_value_options,
+                                **(turn_reply_options if not belief_calibration_required else {}),
                                 game_callback=record_training_game,
                                 reserved_seeds=evaluation_map_seeds,
                                 replay_examples=calibration_replay,
@@ -6005,8 +6212,8 @@ def train_promotion_league(
                                         games=belief_calibration_eval_games,
                                         updates_per_game=0,
                                         candidate=candidate,
-                                        opponent_models=frozen_models,
-                                        opponent_weights=probabilities,
+                                        opponent_models=(champion,),
+                                        opponent_weights=(1.0,),
                                         anchor_model=None,
                                         anchor_policy_weight=0.0,
                                         anchor_value_weight=0.0,
@@ -6285,6 +6492,7 @@ def train_promotion_league(
                                 ),
                                 gate_mcts,
                                 mcts_gate_games,
+                                model_b_uses_mcts=False,
                                 num_threads=num_threads,
                                 max_pending_leaves=max_pending_leaves,
                                 visible_action_history=visible_action_history,
@@ -6296,6 +6504,8 @@ def train_promotion_league(
                                 game_callback=record_rung_gate_game,
                                 model_a_label=candidate_evaluation_label,
                                 model_b_label=champion_path.stem,
+                                **mcts_evaluation_options,
+                                **({"replace_failed_pairs": False, **turn_reply_options} if turn_reply_options else {}),
                             )
                             mcts_gate_map_seeds = _updated_mcts_gate_map_schedule(
                                 mcts_gate_map_seeds,
@@ -6313,13 +6523,10 @@ def train_promotion_league(
                             )
                             baseline_gate: Dict[str, Any] | None = None
                             baseline_valid = True
-                            # A replacement pair changes the arena itself.
-                            # The accepted model from the prior rung must be
-                            # measured again on that same recovered schedule;
-                            # comparing against its score on the abandoned
-                            # maps can reject a genuinely equal or better
-                            # candidate merely because the new map is harder.
-                            if arena_rebased:
+                            # Re-evaluate the exact starting weights at this
+                            # search budget, including the first rung. A score
+                            # from another budget or arena is not a baseline.
+                            if bool(rung_gate.get("valid", 1.0)):
                                 candidate_after_rung = model_state_on_cpu(candidate)
                                 try:
                                     restore_model_state(candidate, best_mcts_state)
@@ -6330,6 +6537,7 @@ def train_promotion_league(
                                         gate_mcts,
                                         mcts_gate_games,
                                         num_threads=num_threads,
+                                        model_b_uses_mcts=False,
                                         max_pending_leaves=max_pending_leaves,
                                         visible_action_history=(
                                             visible_action_history
@@ -6350,6 +6558,8 @@ def train_promotion_league(
                                             f"{candidate_evaluation_label} baseline"
                                         ),
                                         model_b_label=champion_path.stem,
+                                        **mcts_evaluation_options,
+                                        **turn_reply_options,
                                     )
                                 finally:
                                     restore_model_state(
@@ -6398,6 +6608,7 @@ def train_promotion_league(
                                 game_callback=record_absorption_gate_game,
                                 candidate_label=candidate_evaluation_label,
                                 opponent_labels=population_evaluation_labels,
+                                visible_action_history=visible_action_history,
                                 num_threads=num_threads,
                                 max_actions=mcts.native_max_actions,
                             )
@@ -6424,10 +6635,6 @@ def train_promotion_league(
                             network_absorbed_search = (
                                 raw_policy_score >= best_raw_policy_score
                                 and raw_worst_score >= best_raw_worst_score
-                                and raw_city_capture_rate
-                                >= best_raw_city_capture_rate
-                                and raw_completion_rate
-                                >= best_raw_completion_rate
                             )
                             accepted = search_ready and network_absorbed_search
                             if accepted:
@@ -6435,10 +6642,6 @@ def train_promotion_league(
                                 best_mcts_score = rung_score
                                 best_raw_policy_score = raw_policy_score
                                 best_raw_worst_score = raw_worst_score
-                                best_raw_city_capture_rate = (
-                                    raw_city_capture_rate
-                                )
-                                best_raw_completion_rate = raw_completion_rate
                                 population_summary["mcts_ladder_accepted"] += 1.0
                                 verified_mcts_path = _next_checkpoint_path(
                                     checkpoint_dir,
@@ -6645,8 +6848,8 @@ def train_promotion_league(
                             database.finalise_candidate(
                                 candidate_id, promoted_path=None
                             )
-                            challenger_path = None
-                            challenger_id = None
+                            challenger_path = previous_challenger_path
+                            challenger_id = previous_challenger_id
                         last_candidate_score = 0.0
                         last_population_score = 0.0
                         mcts_collected_games = sum(
@@ -6660,6 +6863,11 @@ def train_promotion_league(
                                 "population_pool_updates", 0.0
                             ))
                             for row in population_summary["mcts_ladder"]
+                        )
+                        mcts_retained_updates = sum(
+                            float(row.get("training", {}).get("population_pool_updates", 0.0))
+                            for row in population_summary["mcts_ladder"]
+                            if row.get("accepted")
                         )
                         mcts_gate_summary = {
                             "promoted": 0.0,
@@ -6675,6 +6883,7 @@ def train_promotion_league(
                             ),
                             "mcts_collection_games": mcts_collected_games,
                             "mcts_optimisation_updates": mcts_optimisation_updates,
+                            "mcts_retained_updates": mcts_retained_updates,
                             "mcts_ready_for_promotion_gate": 0.0,
                             "mcts_ladder_accepted": float(
                                 population_summary["mcts_ladder_accepted"]
@@ -6682,7 +6891,7 @@ def train_promotion_league(
                             "mcts_ladder_required": float(
                                 expected_mcts_rungs
                             ),
-                            "retained_challenger": float(retained_verified_rung),
+                            "retained_challenger": float(challenger_path is not None),
                             "verified_mcts_path": (
                                 str(verified_mcts_path)
                                 if verified_mcts_path is not None else ""
@@ -6699,7 +6908,7 @@ def train_promotion_league(
                         run.log(
                             round=round_index,
                             mcts_ready_for_promotion_gate=0.0,
-                            retained_challenger=float(retained_verified_rung),
+                            retained_challenger=float(challenger_path is not None),
                             promoted=0.0,
                             promotions=promotions,
                         )
@@ -6776,6 +6985,7 @@ def train_promotion_league(
                             game_callback=record_evaluation_game,
                             model_a_label=candidate_evaluation_label,
                             model_b_label=opponent_path.stem,
+                            **mcts_evaluation_options,
                         )
                         result = {
                             "opponent_id": opponent_id,
@@ -6857,6 +7067,19 @@ def train_promotion_league(
                         promoted_path = _next_checkpoint_path(checkpoint_dir, checkpoint_prefix)
                         save_model(promoted_path, candidate, model_config)
                         database.finalise_candidate(candidate_id, promoted_path=promoted_path)
+                        promoted_fingerprint = _checkpoint_fingerprint(promoted_path)
+                        _save_belief_apprentice_state(
+                            promoted_path.with_suffix(promoted_path.suffix + ".json"),
+                            {
+                                "stage": "mcts_promoted",
+                                "champion_path": str(promoted_path.resolve()),
+                                "champion_fingerprint": promoted_fingerprint,
+                                "apprentice_fingerprint": promoted_fingerprint,
+                                "ready": False,
+                                "held_out_games": 0,
+                                "validation_signature": None,
+                            },
+                        )
                         if champion_mode == "auto":
                             # The accepted absorption ladder is the evidence
                             # that this new checkpoint may itself generate the
@@ -6925,8 +7148,8 @@ def train_promotion_league(
                                 games=belief_calibration_eval_games,
                                 updates_per_game=0,
                                 candidate=candidate,
-                                opponent_models=frozen_models,
-                                opponent_weights=probabilities,
+                                opponent_models=(champion,),
+                                opponent_weights=(1.0,),
                                 anchor_model=None,
                                 anchor_policy_weight=0.0,
                                 anchor_value_weight=0.0,
@@ -7164,6 +7387,17 @@ def train_promotion_league(
                 "league_evaluation_seed": float(resolved_evaluation_seed),
                 "league_evaluation_seed_stride": float(evaluation_seed_stride),
             }
+            if last_mcts_value:
+                summary.update(
+                    league_last_mcts_value_accepted=float(last_mcts_value["accepted"]),
+                    league_last_mcts_value_checkpoint=last_mcts_value["checkpoint"] or "",
+                    league_last_mcts_value_reason=last_mcts_value["reason"],
+                    league_last_mcts_value_updates=float((last_mcts_value.get("fit") or {}).get("updates", 0)),
+                    league_last_mcts_value_leaf_positions=float(last_mcts_value["sampled_leaf_positions"]),
+                )
+                for arm, score in (last_mcts_value.get("arena") or {}).get("paired_scores", {}).items():
+                    if score is not None:
+                        summary[f"league_last_mcts_value_{arm}_score"] = float(score)
             if last_training:
                 summary["league_last_pool_updates"] = float(
                     last_training.get("pool", {}).get(
@@ -7173,6 +7407,12 @@ def train_promotion_league(
                 population_rung_rows = last_training.get("population", {}).get(
                     "mcts_ladder", []
                 )
+                if mcts_turn_reply is not None:
+                    for metric in ("policy_targets", "third_turn_attempts", "third_turn_scored", "third_turn_changed_moves"):
+                        summary[f"league_last_mcts_turn_reply_{metric}"] = sum(
+                            float(row.get("training", {}).get(f"population_pool_turn_reply_{metric}", 0.0))
+                            for row in population_rung_rows
+                        )
                 summary["league_last_population_games"] = float(
                     sum(
                         float(row.get("training", {}).get("population_pool_games", 0.0))
@@ -7233,6 +7473,11 @@ def train_promotion_league(
                         ))
                         for row in population_rung_rows
                     )
+                )
+                summary["league_last_mcts_rung_retained_updates"] = sum(
+                    float(row.get("training", {}).get("population_pool_updates", 0.0))
+                    for row in population_rung_rows
+                    if row.get("accepted")
                 )
                 probe = last_training.get("population", {}).get(
                     "mcts_probe", {}

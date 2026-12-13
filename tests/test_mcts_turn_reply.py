@@ -237,6 +237,55 @@ def policy_output_for(worlds, values):
     ), SimpleNamespace(policy_logits=logits, value=torch.tensor(values))
 
 
+def test_zero_reply_value_routes_frozen_policies_and_keeps_terminal_results(monkeypatch):
+    model, primary, archived = object(), object(), object()
+    search = TurnReplySearch(
+        model, primary, torch.device("cpu"), candidates=2, particles=1, visible_action_history=0,
+        max_rollout_actions=2, belief_retries=0, belief_temperature=0.0,
+    )
+    worlds = [
+        DetachedWorld({309: ((1, 0, 1, 0), (31, 41), None)}, multiple_actions=True),
+        DetachedWorld({104: ((1, 0, 1, 0), (32, 51), 1)}, multiple_actions=True),
+    ]
+    routed = []
+
+    def forward(active_model, branches, *, events):
+        routed.append((active_model, [len(world.actions) for world in branches]))
+        return policy_output_for(branches, [0.8] * len(branches))
+
+    monkeypatch.setattr(search, "_forward", forward)
+    reply = search.score_paired_replies(
+        worlds, [309, 104], [1, 1], [{}, {}], prepare_followup=True,
+        value_scale=0.0, opponent_models=[primary, archived],
+    )
+    np.testing.assert_array_equal(reply.scores, [[0.0, 0.0]])
+    result = search.score_followup_turns(
+        worlds, [1, 1], [{}, {}], reply.next_actions, reply.scores, max_actions=1, value_scale=0.0,
+    )
+    np.testing.assert_array_equal(result.scores, [[0.0, 1.0]])
+    assert result.inference_rows == 0  # Cached actions and exact/zero values.
+    assert routed == [(primary, [1]), (archived, [1]), (model, [2, 2])]
+
+
+def test_refiner_ticks_unsearched_turns_and_discards_mirror_when_slot_resets():
+    request, root, active, selected = make_root()
+    reply = make_reply(TurnReplyConfig(third_turn_max_actions=12))
+    reply.refine(request, root, active, selected, None, eligible=np.array([False]))
+    assert reply.turns_seen[0] == 1
+    reply.advance(request, np.array([309]), active)
+    reply.sources[0] = object()
+    reply.next_reply_turn[0] = 4
+    reply.next_third_turn[0] = 7
+
+    reply.reset_slots(np.array([0]), np.array([456]))
+
+    assert reply.seeds[0] == 456
+    assert reply.previous_players[0] == -1 and reply.turns_seen[0] == 0
+    assert reply.next_reply_turn[0] == reply.next_third_turn[0] == 1
+    assert not reply.sources and not reply.prefixes[0]
+    assert reply.stats["turn_starts"] == 1
+
+
 @pytest.mark.parametrize(("winner", "terminal_score"), [(1, 1.0), (0, -1.0), (-1, 0.0)])
 def test_third_turn_uses_cached_action_and_stops_before_opponent_acts(monkeypatch, winner, terminal_score):
     model, opponent = object(), object()

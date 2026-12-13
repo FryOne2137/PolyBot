@@ -16,13 +16,22 @@ from .matches import _new_env
 class MCTSTurnReply:
     """Refine close MCTS decisions using the hypotheses already used by the tree."""
 
-    def __init__(self, models, device, training, seeds, config, history):
+    def __init__(self, models, device, training, seeds, config, history, *, value_scale=1.0, opponent_agents=None):
         self.training = training
-        self.seeds = seeds
+        self.seeds = np.asarray(seeds, dtype=np.uint32).copy()
         self.config = config
         self.history = history
+        if not 0 <= value_scale <= 1:
+            raise ValueError("turn-reply value scale must be in [0, 1]")
+        self.value_scale = value_scale
+        self.opponent_models = None
+        if opponent_agents is not None:
+            agents = np.asarray(opponent_agents, dtype=np.int32)
+            if agents.shape != self.seeds.shape or np.any((agents < 1) | (agents >= len(models))):
+                raise ValueError("turn-reply opponent routing requires a frozen model per slot")
+            self.opponent_models = tuple(models[agent] for agent in agents)
         self.search = TurnReplySearch(
-            *models, device, candidates=2, particles=config.particles, visible_action_history=history,
+            models[0], models[1], device, candidates=2, particles=config.particles, visible_action_history=history,
             max_rollout_actions=config.max_rollout_actions, belief_retries=0, belief_temperature=0.0,
         )
         self.sources = {}
@@ -69,20 +78,39 @@ class MCTSTurnReply:
                 if not valid:
                     self.sources[row] = None
 
-    def refine(self, request, root, active, selected, particles):
+    def reset_slots(self, rows, seeds):
+        """Discard mirrors and turn clocks before the slots start new games."""
+        self.seeds[rows] = seeds
+        self.previous_players[rows] = -1
+        self.turns_seen[rows] = 0
+        self.next_reply_turn[rows] = 1
+        self.next_third_turn[rows] = 1
+        for row in rows:
+            self.sources.pop(row, None)
+            self.prefixes[row].clear()
+
+    def refine(self, request, root, active, selected, particles, *, eligible=None, action_support=None):
         players = np.asarray(request["to_play"])
         starts = active & (request["agent_id"] == 0) & (players != self.previous_players)
         self.stats["turn_starts"] += int(starts.sum())
         self.turns_seen[starts] += 1
         ready = starts & (self.turns_seen >= self.next_reply_turn)
         self.stats["cooldown_turns"] += int(starts.sum() - ready.sum())
+        if particles is None:
+            return
+        if eligible is not None:
+            ready &= eligible
         branches, actions, root_players, journals, pending = [], [], [], [], []
+        opponents = []
         for row in np.flatnonzero(ready):
             chosen = int(selected[row])
             visits = root["visit_count"][row]
-            challengers = np.flatnonzero(root["action_mask"][row] & (visits > 0))
+            candidates = root["action_mask"][row].astype(bool) & (visits > 0)
+            if action_support is not None:
+                candidates &= action_support[row]
+            challengers = np.flatnonzero(candidates)
             challengers = challengers[challengers != chosen]
-            if not len(challengers) or visits[chosen] <= 0:
+            if not len(challengers) or not candidates[chosen]:
                 continue
             other = int(challengers[np.argmax(visits[challengers])])
             leading_visits, alternate_visits = (int(visits[i]) for i in (chosen, other))
@@ -120,6 +148,8 @@ class MCTSTurnReply:
                 actions.extend(root_actions)
                 root_players.extend((player, player))
                 journals.extend((journal, journal))
+                if self.opponent_models is not None:
+                    opponents.extend((self.opponent_models[row],) * 2)
                 if len(branches) // 2 - first >= self.config.particles:
                     break
             end = len(branches) // 2
@@ -131,8 +161,11 @@ class MCTSTurnReply:
         if not pending:
             return
         third_enabled = self.config.third_turn_max_actions > 0
+        rollout_options = {"value_scale": self.value_scale} if self.value_scale != 1.0 else {}
+        if opponents:
+            rollout_options["opponent_models"] = opponents
         reply = self.search.score_paired_replies(
-            branches, actions, root_players, journals, prepare_followup=third_enabled,
+            branches, actions, root_players, journals, prepare_followup=third_enabled, **rollout_options,
         )
         self.stats["simulated_actions"] += reply.simulated_actions
         self.stats["inference_rows"] += reply.inference_rows
@@ -175,6 +208,7 @@ class MCTSTurnReply:
         result = self.search.score_followup_turns(
             [branches[i] for i in indices], [root_players[i] for i in indices], [journals[i] for i in indices],
             reply.next_actions[indices], reply.scores[world_indices], max_actions=self.config.third_turn_max_actions,
+            **({"value_scale": self.value_scale} if self.value_scale != 1.0 else {}),
         )
         self.stats["third_turn_seconds"] += perf_counter() - started
         self.stats["third_turn_simulated_actions"] += result.simulated_actions

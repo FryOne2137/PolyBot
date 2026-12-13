@@ -134,6 +134,8 @@ def mcts_config_from_args(args: argparse.Namespace) -> MCTSConfig:
         found_city_prior_bonus=getattr(args, "found_city_prior_bonus", 3.0),
         attack_prior_bonus=getattr(args, "attack_prior_bonus", 0.8),
         end_turn_prior_penalty=getattr(args, "end_turn_prior_penalty", 2.0),
+        raw_rollout_temperature=getattr(args, "population_raw_rollout_temperature", 0.0),
+        post_search_exploration_rate=getattr(args, "mcts_post_search_exploration_rate", 0.0),
     )
 
 

@@ -105,8 +105,8 @@ class TurnReplySearch:
         return packets, tensors, output
 
     @torch.inference_mode()
-    def policy_actions(self, worlds, *, opponent=False, events=None) -> list[int]:
-        model = self.opponent if opponent else self.model
+    def policy_actions(self, worlds, *, opponent=False, events=None, model_override=None) -> list[int]:
+        model = (self.opponent if opponent else self.model) if model_override is None else model_override
         options = {} if events is None else {"events": events}
         packets, tensors, output = self._forward(model, worlds, **options)
         return self._greedy_actions(packets, tensors, output)
@@ -165,7 +165,7 @@ class TurnReplySearch:
         )
         return scores.reshape(len(worlds), len(actions)), ready.reshape(len(worlds), len(actions)), branches, steps
 
-    def _rollout_batch(self, branches, actions, root_players, *, source_events=None):
+    def _rollout_batch(self, branches, actions, root_players, *, source_events=None, opponent_models=None):
         scores = np.full(len(branches), np.nan, dtype=np.float64)
         observed_reply = np.zeros(len(branches), dtype=bool)
         ready = np.zeros(len(branches), dtype=bool)
@@ -196,7 +196,7 @@ class TurnReplySearch:
                     inference_rows += len(rows)
                 else:
                     chosen, evaluated = self._continuation_actions(
-                        branches, rows, opponent, source_events, root_players,
+                        branches, rows, opponent, source_events, root_players, opponent_models=opponent_models,
                     )
                     inference_rows += evaluated
                 for index, action in zip(rows, chosen, strict=True):
@@ -206,7 +206,7 @@ class TurnReplySearch:
                 simulated_actions += len(rows)
         return scores, ready, simulated_actions, inference_rows
 
-    def _continuation_actions(self, branches, rows, opponent, source_events, root_players):
+    def _continuation_actions(self, branches, rows, opponent, source_events, root_players, *, opponent_models=None):
         actions = np.empty(len(rows), dtype=np.int32)
         need_policy = []
         for offset, index in enumerate(rows):
@@ -215,11 +215,17 @@ class TurnReplySearch:
                 actions[offset] = legal[0]
             else:
                 need_policy.append(offset)
-        if need_policy:
-            indices = [rows[offset] for offset in need_policy]
+        groups = {None: need_policy} if need_policy else {}
+        if opponent and opponent_models is not None:
+            groups = {}
+            for offset in need_policy:
+                groups.setdefault(opponent_models[rows[offset]], []).append(offset)
+        for model, offsets in groups.items():
+            indices = [rows[offset] for offset in offsets]
             events = [self._branch_events(branches, source_events, root_players, i) for i in indices]
-            actions[need_policy] = self.policy_actions(
-                [branches[i] for i in indices], opponent=opponent, events=events,
+            options = {"model_override": model} if model is not None else {}
+            actions[offsets] = self.policy_actions(
+                [branches[i] for i in indices], opponent=opponent, events=events, **options,
             )
         return actions, len(need_policy)
 
@@ -229,26 +235,31 @@ class TurnReplySearch:
         )
 
     @torch.inference_mode()
-    def score_paired_replies(self, branches, actions, root_players, source_events, *, prepare_followup=False):
+    def score_paired_replies(self, branches, actions, root_players, source_events, *, prepare_followup=False,
+                             value_scale=1.0, opponent_models=None):
         """Score paired candidates on detached worlds at the start of their next turn."""
         scores, ready, steps, inference_rows = self._rollout_batch(
-            branches, actions, root_players, source_events=source_events,
+            branches, actions, root_players, source_events=source_events, opponent_models=opponent_models,
         )
         complete = (np.isfinite(scores) | ready).reshape(-1, 2).all(axis=1)
         rows = np.flatnonzero(ready & np.repeat(complete, 2))
         next_actions = np.full(len(branches), -1, dtype=np.int32) if prepare_followup else None
-        if rows.size:
+        if rows.size and (value_scale or prepare_followup):
             events = [self._branch_events(branches, source_events, root_players, i) for i in rows]
             packets, tensors, output = self._forward(self.model, [branches[i] for i in rows], events=events)
-            scores[rows] = output.value.reshape(-1).float().cpu().numpy()
+            scores[rows] = value_scale * output.value.reshape(-1).float().cpu().numpy() if value_scale else 0.0
             if next_actions is not None:
                 # The value forward also computed the first follow-up action.
                 next_actions[rows] = self._greedy_actions(packets, tensors, output)
+            inference_rows += len(rows)
+        elif rows.size:
+            scores[rows] = 0.0
         unfinished = int((~(np.isfinite(scores) | ready)).sum())
-        return PairedTurnResult(scores.reshape(-1, 2), steps, inference_rows + len(rows), unfinished, next_actions)
+        return PairedTurnResult(scores.reshape(-1, 2), steps, inference_rows, unfinished, next_actions)
 
     @torch.inference_mode()
-    def score_followup_turns(self, branches, root_players, source_events, first_actions, previous_scores, *, max_actions):
+    def score_followup_turns(self, branches, root_players, source_events, first_actions, previous_scores, *,
+                             max_actions, value_scale=1.0):
         """Play the second own turn and score the opposing observer at the handoff."""
         scores = np.where(first_actions >= 0, np.nan, previous_scores.reshape(-1))
         handed_off = np.zeros(len(branches), dtype=bool)
@@ -272,12 +283,15 @@ class TurnReplySearch:
 
         complete = (np.isfinite(scores) | handed_off).reshape(-1, 2).all(axis=1)
         rows = np.flatnonzero(handed_off & np.repeat(complete, 2))
-        if rows.size:
+        if rows.size and value_scale:
             events = [self._branch_events(branches, source_events, root_players, i) for i in rows]
             _, _, output = self._forward(self.model, [branches[i] for i in rows], events=events)
-            scores[rows] = -output.value.reshape(-1).float().cpu().numpy()
+            scores[rows] = -value_scale * output.value.reshape(-1).float().cpu().numpy()
+            inference_rows += len(rows)
+        elif rows.size:
+            scores[rows] = 0.0
         unfinished = int((~(np.isfinite(scores) | handed_off)).sum())
-        return PairedTurnResult(scores.reshape(-1, 2), simulated_actions, inference_rows + len(rows), unfinished)
+        return PairedTurnResult(scores.reshape(-1, 2), simulated_actions, inference_rows, unfinished)
 
     def _score_branches(self, worlds, actions, root_player):
         scores, ready, branches, steps = self._rollout_branches(worlds, actions, root_player)

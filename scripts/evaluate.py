@@ -143,7 +143,7 @@ def main() -> None:
         "--turn-reply-third-turn-min-interval", type=int, default=6,
         help="Minimum number of candidate turns between third-turn attempts (default: 6)",
     )
-    add_turn_plan_options(parser)
+    add_turn_plan_options(parser, third_turn=True)
     parser.add_argument("--inference-batch-size", type=int, default=32)
     parser.add_argument(
         "--mcts-threads", type=int,
@@ -178,6 +178,8 @@ def main() -> None:
     turn_reply_mode = args.mode == "mcts-turn-reply"
     turn_plan_mode = args.mode == "turn-plan"
     paired_search_mode = turn_reply_mode or turn_plan_mode or args.mode == "mcts-vs-raw"
+    if args.turn_plan_third_turn_max_actions and not turn_plan_mode:
+        parser.error("--turn-plan-third-turn-max-actions requires --mode turn-plan")
     if args.belief_particle_temperature is None:
         args.belief_particle_temperature = 0.15 if (turn_reply_mode or turn_plan_mode) else 0.0
     if args.require_native_actor_search or turn_reply_mode or turn_plan_mode:

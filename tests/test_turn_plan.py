@@ -46,18 +46,28 @@ class _World:
         return 0.6 if self.trace[1:2] == [20] else -0.6
 
 
-def _planner(monkeypatch, *, confirmation_changes=False, max_actions=3):
+class _ThirdTurnWorld(_World):
+    def current_player(self):
+        return int(len(self.trace) == 2 or len(self.trace) >= 5)
+
+    def value(self):
+        if len(self.trace) < 5:
+            return 0.0
+        return -0.8 if self.trace[1] == 20 else 0.8
+
+
+def _planner(monkeypatch, *, confirmation_changes=False, max_actions=3, world_type=_World, **config):
     search = TurnPlanSearch(
         object(), object(), torch.device("cpu"),
-        TurnPlanConfig(candidates=3, confirm_particles=1, max_actions=max_actions, tactical_only=False),
+        TurnPlanConfig(candidates=3, confirm_particles=1, max_actions=max_actions, tactical_only=False, **config),
         visible_action_history=0,
     )
 
     def hypotheses(_env, _packet, _tensors, _logits, _player, _seed, metrics):
         metrics["accepted_particles"] += 1
-        yield np.array([0]), _World()
+        yield np.array([0]), world_type()
         metrics["accepted_particles"] += 1
-        yield np.array([confirmation_changes]), _World(confirmation_changes)
+        yield np.array([confirmation_changes]), world_type(confirmation_changes)
 
     def forward(_model, worlds, **_kwargs):
         output = SimpleNamespace(
@@ -66,10 +76,11 @@ def _planner(monkeypatch, *, confirmation_changes=False, max_actions=3):
             state=torch.tensor([[world.value()] for world in worlds]),
             belief_logits=[],
         )
-        return [world.model_request_numpy() for world in worlds], None, output
+        tensors = SimpleNamespace(action_mask=torch.ones_like(output.policy_logits, dtype=torch.bool))
+        return [world.model_request_numpy() for world in worlds], tensors, output
 
     monkeypatch.setattr(search, "_hypotheses", hypotheses)
-    monkeypatch.setattr(search, "_world", lambda _env, tokens, *_args: _World(bool(tokens[0])))
+    monkeypatch.setattr(search, "_world", lambda _env, tokens, *_args: world_type(bool(tokens[0])))
     monkeypatch.setattr(search, "_forward", forward)
     monkeypatch.setattr(search, "_sample", lambda *_args: 1)
     return search
@@ -122,6 +133,49 @@ def test_budget_cutoff_does_not_score_unfinished_reply(monkeypatch):
     assert decision.pair is None
     assert decision.metrics["unfinished_branches"] == 3
     assert decision.metrics["simulated_actions"] == 6
+
+
+def test_third_turn_flips_opponent_value_and_preserves_captured_leaves(monkeypatch):
+    search = _planner(monkeypatch, world_type=_ThirdTurnWorld, third_turn_max_actions=2)
+    root = _ThirdTurnWorld()
+    decision = search.decide(root, raw_action=10, seed=7, capture_pair=True)
+    assert decision.reason == "plan_selected"
+    assert decision.actions == (10, 20)
+    assert len(decision.observations) == 2
+    assert decision.metrics["third_turn_simulated_actions"] == 8
+    assert decision.metrics["third_turn_complete_pairs"] == 2
+    assert decision.metrics["third_turn_decisions_changed"] == 1
+    assert decision.pair is not None
+    assert decision.pair.raw.world.trace == [10, 10, 10]
+    assert decision.pair.alternative.world.trace == [10, 20, 10]
+    assert decision.pair.alternative.make_world().trace == [10, 20, 10]
+    assert root.trace == []
+
+
+@pytest.mark.parametrize("timeout_at_confirmation", [False, True])
+def test_incomplete_third_turn_preserves_two_turn_decision(monkeypatch, timeout_at_confirmation):
+    class World(_ThirdTurnWorld):
+        def current_player(self):
+            # Keep just the alternative in the second own turn one step longer.
+            late = self.trace[1:2] == [20] and (not timeout_at_confirmation or self.changed_observation)
+            return int(len(self.trace) == 2 or len(self.trace) >= 4 + late)
+
+        def model_request_numpy(self):
+            packet = super().model_request_numpy()
+            packet["map_tokens"][0, 0] = 0
+            return packet
+
+        def value(self):
+            if len(self.trace) >= 4:
+                return -0.8 if self.trace[1] == 20 else 0.0
+            return 0.3 if len(self.trace) == 3 and self.trace[1] == 20 else 0.0
+
+    search = _planner(monkeypatch, world_type=World, third_turn_max_actions=1, confirmation_changes=True)
+    decision = search.decide(World(), raw_action=10, seed=7)
+    assert decision.actions == (10, 20)
+    assert decision.metrics["third_turn_incomplete_pairs"] == 1
+    assert decision.metrics["third_turn_complete_pairs"] == int(timeout_at_confirmation)
+    assert decision.metrics["third_turn_decisions_changed"] == 0
 
 
 def test_public_signature_guards_observations_and_legal_actions():

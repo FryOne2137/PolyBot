@@ -33,6 +33,8 @@ class TurnPlanConfig:
     turn_interval: int = 3
     value_scale: float = 0.25
     tactical_only: bool = True
+    third_turn_max_actions: int = 0
+    third_turn_value_gap: float = 0.15
 
     def __post_init__(self):
         if self.candidates < 2 or self.max_actions < 1 or self.turn_interval < 1:
@@ -43,6 +45,8 @@ class TurnPlanConfig:
             raise ValueError("turn plan temperature must be finite and positive")
         if not 0 <= self.min_gain <= 2 or not 0 <= self.value_scale <= 1:
             raise ValueError("turn plan gain must be in [0, 2] and value scale in [0, 1]")
+        if self.third_turn_max_actions < 0 or not 0 <= self.third_turn_value_gap <= 2:
+            raise ValueError("third-turn action budget must be nonnegative and value gap must be in [0, 2]")
 
 
 @dataclass(frozen=True)
@@ -367,6 +371,37 @@ class TurnPlanSearch(TurnReplySearch):
 
         return TurnPlanPair(leaf(raw), leaf(alternative), player, int(packet["obs"].get("turn", 0)))
 
+    def _third_turn_gain(self, raw, alternative, player, source_events, metrics, *, pair=None):
+        branches = raw, alternative
+        active = [index for index, branch in enumerate(branches) if branch.terminal is None]
+        if not active:
+            return None
+        worlds = [branch.world for branch in branches]
+        if pair is not None:
+            # Captured training leaves must remain at the end of the reply.
+            for index in active:
+                leaf = (pair.raw, pair.alternative)[index]
+                worlds[index] = leaf.make_world()
+                metrics["third_turn_replay_actions"] += leaf.actions_taken
+        root_players = np.full(2, player)
+        events = [source_events, source_events]
+        first_actions = np.full(2, -1, dtype=np.int32)
+        first_actions[active], inference_rows = self._continuation_actions(worlds, active, False, events, root_players)
+        result = self.score_followup_turns(
+            worlds, root_players, events, first_actions,
+            np.asarray([raw.score, alternative.score]), max_actions=self.config.third_turn_max_actions,
+            value_scale=self.config.value_scale,
+        )
+        metrics["third_turn_attempts"] += 1
+        metrics["third_turn_simulated_actions"] += result.simulated_actions
+        metrics["simulated_actions"] += result.simulated_actions
+        metrics["inference_rows"] += inference_rows + result.inference_rows
+        if not np.isfinite(result.scores).all():
+            metrics["third_turn_incomplete_pairs"] += 1
+            return None
+        metrics["third_turn_complete_pairs"] += 1
+        return float(result.scores[0, 1] - result.scores[0, 0])
+
     @torch.inference_mode()
     def decide(self, env, *, raw_action: int, seed: int, capture_pair: bool = False) -> TurnPlanDecision:
         metrics = dict.fromkeys((
@@ -374,6 +409,11 @@ class TurnPlanSearch(TurnReplySearch):
             "accepted_particles", "conservative_particles", "complete_branches",
             "unfinished_branches", "compared_particles",
         ), 0)
+        if self.config.third_turn_max_actions:
+            metrics.update(dict.fromkeys((
+                "third_turn_attempts", "third_turn_complete_pairs", "third_turn_incomplete_pairs",
+                "third_turn_replay_actions", "third_turn_simulated_actions", "third_turn_decisions_changed",
+            ), 0))
         packet = env.model_request_numpy()
         if not self.should_search(packet):
             return TurnPlanDecision(metrics=metrics, reason="quiet")
@@ -399,12 +439,18 @@ class TurnPlanSearch(TurnReplySearch):
         finalist = max(candidates, key=lambda branch: branch.score)
         metrics["compared_particles"] += 1
         pair = self._pair(env, packet, player, source_events, tokens, raw, finalist) if capture_pair else None
-        if finalist.score - raw.score <= self.config.min_gain:
+        gain = finalist.score - raw.score
+        third_gain = None
+        if self.config.third_turn_max_actions and abs(gain) <= self.config.third_turn_value_gap:
+            third_gain = self._third_turn_gain(raw, finalist, player, source_events, metrics, pair=pair)
+        base_possible = gain > self.config.min_gain
+        third_possible = third_gain is not None and third_gain > self.config.min_gain
+        if not (base_possible or third_possible):
             return TurnPlanDecision(pair=pair, metrics=metrics, reason="raw_preferred")
 
         actions, observations = tuple(finalist.actions), tuple(finalist.observations)
         replay = _Proposal(actions[0], replay_actions=actions, replay_observations=observations)
-        confirmed_gain = 0.0
+        confirmed_gain = confirmed_third_gain = 0.0
         for _ in range(self.config.confirm_particles):
             confirm = next(hypotheses, None)
             if confirm is None:
@@ -416,12 +462,31 @@ class TurnPlanSearch(TurnReplySearch):
                 return TurnPlanDecision(pair=pair, metrics=metrics, reason="confirmation_incomplete")
             metrics["compared_particles"] += 1
             gain = confirmed_alt.score - confirmed_raw.score
-            if gain < 0:
-                return TurnPlanDecision(pair=pair, metrics=metrics, reason="confirmation_rejected")
+            base_possible &= gain >= 0
             confirmed_gain += gain
+            if third_possible:
+                gain = self._third_turn_gain(confirmed_raw, confirmed_alt, player, source_events, metrics)
+                if gain is None:
+                    # Keep one horizon for the entire confirmation. A timeout
+                    # in either branch restores the paired two-turn result.
+                    third_gain = None
+                    third_possible = False
+                else:
+                    third_possible &= gain >= 0
+                    confirmed_third_gain += gain
+            if not (base_possible or third_possible):
+                return TurnPlanDecision(pair=pair, metrics=metrics, reason="confirmation_rejected")
         # A tie in one world is compatible with improvement. Require the
         # additional worlds alone to clear the margin, excluding the world
         # on which the best of several candidates was selected.
-        if self.config.confirm_particles and confirmed_gain <= self.config.min_gain * self.config.confirm_particles:
+        if self.config.confirm_particles:
+            margin = self.config.min_gain * self.config.confirm_particles
+            base_possible &= confirmed_gain > margin
+            third_possible &= confirmed_third_gain > margin
+        selected = base_possible
+        if third_gain is not None:
+            selected = third_possible
+            metrics["third_turn_decisions_changed"] += int(selected != base_possible)
+        if not selected:
             return TurnPlanDecision(pair=pair, metrics=metrics, reason="confirmation_rejected")
         return TurnPlanDecision(actions, observations, pair, metrics, "plan_selected")

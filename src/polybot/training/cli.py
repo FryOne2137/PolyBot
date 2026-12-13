@@ -49,7 +49,7 @@ def add_run_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--exist-ok", action="store_true", help="Reuse --project/TYPE/--name instead of incrementing")
 
 
-def add_turn_plan_options(parser: argparse.ArgumentParser) -> None:
+def add_turn_plan_options(parser: argparse.ArgumentParser, *, third_turn: bool = False) -> None:
     options = parser.add_argument_group("Selective full-turn planning")
     options.add_argument("--turn-plan-candidates", type=int, default=4)
     options.add_argument("--turn-plan-max-actions", type=int, default=32,
@@ -61,6 +61,11 @@ def add_turn_plan_options(parser: argparse.ArgumentParser) -> None:
     options.add_argument("--turn-plan-turn-interval", type=int, default=3)
     options.add_argument("--turn-plan-value-scale", type=float, default=0.25)
     options.add_argument("--turn-plan-tactical-only", action=argparse.BooleanOptionalAction, default=True)
+    if third_turn:
+        options.add_argument("--turn-plan-third-turn-max-actions", type=int, default=0,
+                             help="Separate action cap per finalist branch; a positive limit adds a benchmark arm")
+        options.add_argument("--turn-plan-third-turn-value-gap", type=float, default=0.15,
+                             help="Maximum absolute two-turn score gap that permits a third turn")
 
 
 def turn_plan_config_from_args(args: argparse.Namespace):
@@ -71,6 +76,8 @@ def turn_plan_config_from_args(args: argparse.Namespace):
         confirm_particles=args.turn_plan_confirm_particles, min_gain=args.turn_plan_min_gain,
         temperature=args.turn_plan_temperature, turn_interval=args.turn_plan_turn_interval,
         value_scale=args.turn_plan_value_scale, tactical_only=args.turn_plan_tactical_only,
+        third_turn_max_actions=getattr(args, "turn_plan_third_turn_max_actions", 0),
+        third_turn_value_gap=getattr(args, "turn_plan_third_turn_value_gap", 0.15),
     )
 
 

@@ -150,23 +150,36 @@ def run_paired_pool_arm(model_a, model_b, training, mcts, map_seeds, **pool_opti
 
 
 def evaluate_turn_plan_benchmark(model_a, model_b, training, mcts, map_seeds, *, turn_plan, **pool_options):
-    """Compare raw, native MCTS and the full-turn planner on the same pair schedule."""
+    """Compare raw, native MCTS and each full-turn planner on the same pair schedule."""
     schedule = _map_schedule(map_seeds)
     args = (model_a, model_b, training, mcts, schedule)
+    use_third_turn = turn_plan.third_turn_max_actions > 0
+    two_turn_plan = replace(turn_plan, third_turn_max_actions=0) if use_third_turn else turn_plan
+    variants = [
+        ("raw", "raw", None),
+        ("mcts", "native MCTS", None),
+        ("turn_plan", "turn plan", two_turn_plan),
+    ]
+    if use_third_turn:
+        variants.append(("turn_plan_third_turn", "turn plan with follow-up", turn_plan))
+
     arms = {}
     label = pool_options.get("model_a_label", "model A")
-    for name, mode in (("raw", "raw"), ("mcts", "native MCTS"), ("turn_plan", "turn plan")):
+    for name, mode, configuration in variants:
         options = {
             **pool_options,
             "model_a_uses_mcts": name == "mcts",
             "model_a_label": f"{label} ({mode})",
         }
-        if name == "turn_plan":
-            options["turn_plan"] = turn_plan
+        if configuration is not None:
+            options["turn_plan"] = configuration
         arms[name] = run_paired_pool_arm(*args, **options)
 
     report = {name: result for name, (result, _) in arms.items()}
-    for baseline_name, candidate_name in (("raw", "mcts"), ("raw", "turn_plan"), ("mcts", "turn_plan")):
+    comparisons = [("raw", "mcts"), ("raw", "turn_plan"), ("mcts", "turn_plan")]
+    if use_third_turn:
+        comparisons.extend((("raw", "turn_plan_third_turn"), ("turn_plan", "turn_plan_third_turn")))
+    for baseline_name, candidate_name in comparisons:
         baseline, baseline_games = arms[baseline_name]
         candidate, candidate_games = arms[candidate_name]
         baseline_seconds = baseline["elapsed_seconds"]

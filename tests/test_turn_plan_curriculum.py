@@ -1,5 +1,6 @@
 from copy import deepcopy
 from dataclasses import replace
+import json
 
 import numpy as np
 import pytest
@@ -117,6 +118,12 @@ def test_round_retains_value_only_after_fresh_gameplay_gate(monkeypatch, tmp_pat
     assert arena_maps and all(maps == arena_maps[0] for maps in arena_maps)
     assert set(arena_maps[0]).isdisjoint(seed for maps in captures.values() for seed in maps)
     assert report["replay_pairs"] == 2
+    with np.load(report["replay_path"], allow_pickle=False) as archive:
+        planner_identity = json.loads(archive["metadata"].item())["identity"]["planner"]
+    assert set(planner_identity) == {
+        "candidates", "max_actions", "confirm_particles", "min_gain", "temperature",
+        "turn_interval", "value_scale", "tactical_only",
+    }
     assert report["value_accepted"] is improves_gameplay
     assert report["policy_accepted"] is False
     assert torch.equal(candidate.value_head.weight, (proposed if improves_gameplay else original)["weight"])

@@ -17,6 +17,8 @@ class TurnPlanArena(PublicGameMirrors):
         self, models, device, training, seeds, config, history, *,
         belief_retries, belief_temperature, pair_callback=None, move_callback=None,
     ):
+        if config.third_turn_max_actions and len(training.player_tribes) != 2:
+            raise ValueError("third-turn value comparison requires exactly two players")
         super().__init__(training, seeds, history)
         self.config = config
         self.search = TurnPlanSearch(

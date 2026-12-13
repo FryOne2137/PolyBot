@@ -174,13 +174,17 @@ def run_turn_plan_round(
     replay_directory.mkdir(parents=True, exist_ok=True)
     database_path = replay_directory / "maps.sqlite"
     schedules, reserved, outside_selection = _allocate_schedules(database_path, training.seed, evaluation_seed, settings)
+    planner_identity = asdict(plan)
+    if not plan.third_turn_max_actions:
+        # Preserve the identity of replays recorded before the benchmark option existed.
+        del planner_identity["third_turn_max_actions"], planner_identity["third_turn_value_gap"]
     identity = {
         **value_replay_identity(candidate, training, visible_action_history=pool_options["visible_action_history"]),
         "feature_source": "detached_after_opponent_turn",
         "phase_definition": "root_turn_0_to_19_20_to_59_60_plus",
         "frozen_candidate": _frozen_fingerprint(candidate),
         "opponent": model_fingerprint(opponent, policy_only=True),
-        "planner": asdict(plan), "repeats": settings.rollout_repeats,
+        "planner": planner_identity, "repeats": settings.rollout_repeats,
         "rollout_actions": settings.rollout_max_actions, "rollout_temperature": settings.rollout_temperature,
         "belief_temperature": mcts.belief_particle_temperature, "belief_retries": pool_options["belief_retries"],
     }

@@ -1,3 +1,4 @@
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -88,3 +89,44 @@ def test_turn_plan_benchmark_keeps_public_paired_comparison(monkeypatch, broken_
     assert all(options["map_seeds"] == (17, 17, 61, 61) for options in calls)
     assert report["turn_plan_vs_raw"]["valid"] and report["turn_plan_vs_raw"]["score_gain"] == 0.5
     assert report["mcts_vs_raw"]["valid"] != broken_tree
+    assert "turn_plan_third_turn" not in report
+
+
+def test_turn_plan_benchmark_compares_third_turn_on_the_same_maps_and_seats(monkeypatch):
+    calls = []
+
+    def run(*args, game_callback, **options):
+        calls.append(options)
+        if options["model_a_uses_mcts"]:
+            return {"valid": False, "invalid_reason": "belief recovery failed"}
+        configuration = options.get("turn_plan")
+        use_third_turn = configuration is not None and configuration.third_turn_max_actions > 0
+        for index, seed in enumerate(options["map_seeds"]):
+            game_callback({
+                "map_seed": seed,
+                "model_a_player": index % 2,
+                "score_a": 1.0 if use_third_turn else 0.5,
+                "truncated": False,
+            })
+        return {"valid": True}
+
+    monkeypatch.setattr(mcts_benchmark, "evaluate_matches_pool", run)
+    timestamps = iter((0.0, 1.0, 1.0, 3.0, 3.0, 6.0, 6.0, 12.0))
+    monkeypatch.setattr(mcts_benchmark, "perf_counter", lambda: next(timestamps))
+    settings = TurnPlanConfig(third_turn_max_actions=16, third_turn_value_gap=0.1)
+    report = mcts_benchmark.evaluate_turn_plan_benchmark(
+        None, None, None, None, [17, 61], turn_plan=settings,
+    )
+
+    assert [options.get("turn_plan") for options in calls] == [
+        None, None, replace(settings, third_turn_max_actions=0), settings,
+    ]
+    assert all(not options["model_b_uses_mcts"] and not options["replace_failed_pairs"] for options in calls)
+    assert all(options["map_seeds"] == (17, 17, 61, 61) for options in calls)
+    assert report["mcts_vs_raw"]["valid"] is False
+    for baseline in ("raw", "turn_plan"):
+        gain = report[f"turn_plan_third_turn_vs_{baseline}"]
+        assert gain["valid"] and gain["terminal_score_gain"] == 0.5
+        assert gain["terminal_paired_maps"] == 2
+    gain = report["turn_plan_third_turn_vs_turn_plan"]
+    assert gain["overhead_seconds"] == 3.0 and gain["elapsed_ratio"] == 2.0

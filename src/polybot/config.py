@@ -1,6 +1,7 @@
 """Central, serialisable configuration objects."""
 
 from dataclasses import dataclass
+from math import isfinite
 from typing import Optional
 
 
@@ -93,6 +94,28 @@ class MCTSConfig:
     # Blend a small amount of the legal-action teacher into early MCTS priors.
     # It is a training aid only; the neural network still scores every leaf.
     teacher_prior_weight: float = 0.20
+    # This applies to public policy on rows where no tree is searched.
+    raw_rollout_temperature: float = 0.0
+    # Normally the move executed by a searched root comes from its visit
+    # distribution. The optional heuristic override is separate from raw play.
+    post_search_exploration_rate: float = 0.0
+
+    def __post_init__(self) -> None:
+        for field in ("temperature", "late_temperature", "raw_rollout_temperature",
+                      "belief_particle_temperature"):
+            value = getattr(self, field)
+            if not isfinite(value) or value < 0:
+                raise ValueError(f"{field} must be finite and non-negative")
+        if self.temperature_drop_move < 0:
+            raise ValueError("temperature_drop_move must be non-negative")
+        if not 0 <= self.root_dirichlet_epsilon <= 1:
+            raise ValueError("root_dirichlet_epsilon must be between zero and one")
+        if not isfinite(self.root_dirichlet_concentration) or (
+            self.root_dirichlet_epsilon and self.root_dirichlet_concentration <= 0
+        ):
+            raise ValueError("root_dirichlet_concentration must be finite and positive when root noise is enabled")
+        if not 0 <= self.post_search_exploration_rate <= 1:
+            raise ValueError("post_search_exploration_rate must be between zero and one")
 
 
 @dataclass(frozen=True)

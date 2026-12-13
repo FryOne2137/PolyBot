@@ -9,50 +9,59 @@ from __future__ import annotations
 
 import copy
 from collections import Counter
+from hashlib import blake2b
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from time import perf_counter
 from typing import Any, Callable, Dict, Mapping, Sequence
 
 import numpy as np
 import torch
 from tqdm.auto import tqdm
 
-from ..data.full_actions import exact_self_play_pool
+from ..data.full_actions import actor_belief_rejections, exact_self_play_pool, overlay_actor_root_features
 from ..config import MCTSConfig, ModelConfig, TrainingConfig
 from ..evaluation.matches import evaluate_direct_matches
-from ..data.player_context import flatten_player_context, polyenv_map_type
+from ..data.player_context import polyenv_map_type
 from ..data.polyenv_features import (
     native_batch_to_tensors,
-    native_global_features,
     native_capture_flags,
     stack_examples,
 )
 from ..infrastructure.device import select_device
 from ..infrastructure.randomness import seed_everything
 from ..models.policy_value_belief import PolicyValueBeliefNet
-from ..planning.belief_mcts import BeliefMCTS
 from ..planning.action_pruning import (
     ActionPruningStats,
     prune_search_logits,
     restrict_root_policy_to_candidates,
 )
+from ..planning.turn_reply import TurnReplyConfig
 from .global_mcts_train import _native_leaf_bias
 from .belief_recovery import (
     BeliefQualityError,
     BeliefRecoveryRequired,
+    belief_generator,
     capped_update_target,
     effective_replay_epochs,
-    ismcts_action_difference_rejections,
-    ismcts_rejected_envs,
     particle_temperature,
     partition_recovery_envs,
+    random_stream_seed,
     recovery_rate_exceeded,
-    replace_rejected_particles,
     replacement_seeds,
 )
 from .optimisation import train_batch
-from .mcts_exploration import add_dirichlet_noise_to_root_logits, self_play_temperature
-from .persistent_reanalysis import PersistentReanalyseBuffer, ReanalysePosition
+from .flat_experiments import isolated_rng, model_fingerprint
+from .mcts_exploration import (
+    add_dirichlet_noise_to_root_logits,
+    sample_action_weights,
+    self_play_temperature,
+)
+from .persistent_reanalysis import (
+    PersistentReanalyseBuffer,
+    ReanalysePosition,
+    reanalysis_fingerprint,
+)
 from .replay_buffer import ReplayBuffer, TrainingExample
 from .run_artifacts import TrainingRun
 from .self_play_pool_train import (
@@ -70,7 +79,6 @@ DecisionCallback = Callable[
     [np.ndarray, Mapping[str, np.ndarray], Mapping[str, np.ndarray], np.ndarray], None
 ]
 
-_EVALUATION_MIN_BELIEF_RETRIES = 64
 _EVALUATION_POSITION_RECOVERY_CYCLES = 2
 # A failed belief position must not turn an evaluation gate into an unbounded
 # stream of freshly generated maps.  A gate with this many failed pairs is
@@ -196,6 +204,7 @@ def _evaluation_search_with_recovery(
     direct_value: np.ndarray | None = None,
     on_submitted_beliefs: Callable[[np.ndarray], None] | None = None,
     recovery_cycles: int = _EVALUATION_POSITION_RECOVERY_CYCLES,
+    prior_scale: float = 0.0,
 ) -> tuple[Dict[str, np.ndarray], tuple[BeliefRecoveryRequired, ...]]:
     """Retry one held-out position without changing its state, map, or seed."""
     if recovery_cycles < 1:
@@ -206,15 +215,16 @@ def _evaluation_search_with_recovery(
     if on_submitted_beliefs is not None:
         search_options["on_submitted_beliefs"] = on_submitted_beliefs
     failures: list[BeliefRecoveryRequired] = []
-    for _ in range(int(recovery_cycles)):
+    for cycle in range(int(recovery_cycles)):
         try:
             root = search.search(
                 request,
                 active,
                 root_temperature=0.0,
-                belief_temperature=0.0,
-                prior_scale=0.0,
+                belief_temperature=search.mcts.belief_particle_temperature,
+                prior_scale=prior_scale,
                 mcts_mask=mcts_mask,
+                belief_recovery_cycle=cycle,
                 **search_options,
             )
             return root, tuple(failures)
@@ -401,7 +411,7 @@ def _mark_critical_mcts_examples(
     for example, score in zip(examples, scores):
         example.critical_priority = False
         example.critical_score = float(score)
-    eligible = np.flatnonzero(scores >= minimum_score)
+    eligible = np.flatnonzero((scores > 0.0) & (scores >= minimum_score))
     if not eligible.size or fraction <= 0.0:
         return 0, 0.0
     keep = min(
@@ -412,6 +422,49 @@ def _mark_critical_mcts_examples(
     for index in selected:
         examples[int(index)].critical_priority = True
     return int(selected.size), float(scores[selected].sum())
+
+
+def _population_visit_targets(
+    request: Mapping[str, np.ndarray],
+    root: Mapping[str, np.ndarray],
+    scheduled: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return proportional, public-action-aligned visits and their valid rows."""
+    request_mask = np.asarray(request["action_mask"], dtype=bool)
+    root_mask = np.asarray(root["action_mask"], dtype=bool)
+    request_ids = np.asarray(request["action_id"])
+    root_ids = np.asarray(root["action_id"])
+    root_policy = np.asarray(root["policy"])
+    visits = root.get("visit_count")
+    targets = np.zeros(request_mask.shape, dtype=np.float32)
+    valid = np.zeros(len(targets), dtype=bool)
+    if visits is None:
+        return targets, valid
+    counts = np.asarray(visits)
+    for row in np.flatnonzero(scheduled):
+        positions = np.flatnonzero(request_mask[row])
+        root_positions = np.flatnonzero(root_mask[row])
+        public = request_ids[row, positions]
+        searched = root_ids[row, root_positions]
+        if not np.array_equal(public, searched):
+            public_order = np.argsort(public)
+            search_order = np.argsort(searched)
+            if not np.array_equal(public[public_order], searched[search_order]):
+                continue
+            positions = positions[public_order]
+            root_positions = root_positions[search_order]
+        row_counts = counts[row, root_positions]
+        row_policy = root_policy[row, root_positions]
+        if not np.isfinite(row_counts).all() or np.any(row_counts < 0):
+            continue
+        # The played policy may restrict the configured candidate set. Its
+        # uniform fallback is not evidence from search without edge visits.
+        usable = np.where(np.isfinite(row_policy) & (row_policy > 0), row_counts, 0)
+        total = float(usable.sum())
+        if total > 0:
+            targets[row, positions] = usable / total
+            valid[row] = True
+    return targets, valid
 
 
 def _blend_reanalysis_policy_target(
@@ -436,6 +489,23 @@ def _blend_reanalysis_policy_target(
     return target
 
 
+def _reanalysis_compatible(
+    position: ReanalysePosition,
+    training: TrainingConfig,
+    visible_action_history: int,
+    opponents: Mapping[str, PolicyValueBeliefNet],
+) -> bool:
+    return bool(
+        position.map_size == training.map_size
+        and position.map_type == training.map_type
+        and position.player_tribes == tuple(training.player_tribes)
+        and position.visible_action_history == visible_action_history
+        and position.public_fingerprint
+        and position.legal_action_ids
+        and position.opponent_fingerprint in opponents
+    )
+
+
 def _reanalyse_critical_positions(
     positions: Sequence[ReanalysePosition],
     *,
@@ -448,156 +518,92 @@ def _reanalyse_critical_positions(
     anchor_model: PolicyValueBeliefNet | None = None,
     anchor_policy_weight: float = 0.0,
     anchor_value_weight: float = 0.0,
+    opponents: Mapping[str, PolicyValueBeliefNet] | None = None,
+    num_threads: int | None = None,
+    max_pending_leaves: int = 4,
+    belief_retries: int = 4,
+    belief_action_mode: str = "strict",
+    leaf_value_scale: float = 1.0,
+    opponent_leaf_value_scale: float | None = None,
 ) -> tuple[list[TrainingExample], int]:
-    """Refresh old MCTS targets by replaying their public game prefixes.
-
-    PolyEnv game states are not serialisable through ``SelfPlayPool``.  Its
-    scalar ``GameEnv`` is deterministic from map seed plus legal action ids,
-    however, so a retained critical position can be reconstructed exactly and
-    searched again by the current apprentice.  The terminal value target is
-    intentionally retained from the original completed game; only the stale
-    MCTS policy target is reanalysed.
-    """
-    if not positions:
-        return [], 0
-    compatible_positions = tuple(
-        position
-        for position in positions
-        if int(position.map_size) == int(training.map_size)
-        and str(position.map_type) == str(training.map_type)
-        and int(position.visible_action_history) == int(visible_action_history)
-    )
-    # Configuration changes invalidate native ids by design. Silently
-    # skipping them is safer than calling PolyEnv with a prefix whose action
-    # semantics belonged to a different map generator.
-    if not compatible_positions:
-        return [], 0
-    try:
-        from PolyEnv import Bardur, GameEnv, Imperius
-    except ImportError as error:  # pragma: no cover - depends on local binding
-        raise RuntimeError("PolyEnv GameEnv is required for MCTS reanalysis") from error
-
-    planner = BeliefMCTS(
-        candidate,
-        device,
-        replace(mcts, temperature=0.0),
-        map_size=training.map_size,
-        map_type=training.map_type,
-        visible_action_history=visible_action_history,
-        event_summary_enabled=False,
-    )
+    """Refresh policy via the collection planner and keep the original outcome value."""
+    opponents = opponents or {}
     refreshed: list[TrainingExample] = []
     failed = 0
     candidate.eval()
-    for position in compatible_positions:
+    active = np.ones(1, dtype=bool)
+    for position in positions:
+        if not _reanalysis_compatible(position, training, visible_action_history, opponents):
+            continue
         try:
-            env = GameEnv(
-                seed=int(position.map_seed),
-                map_size=int(training.map_size),
-                players=(Bardur, Imperius),
-                map_type=training.map_type,
+            assignment = (0, 1) if position.player_id == 0 else (1, 0)
+            search = RoutedPoolSearch(
+                training, mcts, (candidate, opponents[position.opponent_fingerprint]),
+                num_envs=1, num_threads=num_threads, max_pending_leaves=max_pending_leaves,
+                visible_action_history=visible_action_history, belief_retries=belief_retries,
+                seed=position.map_seed, belief_action_mode=belief_action_mode,
+                leaf_value_scale=leaf_value_scale,
+                opponent_leaf_value_scale=opponent_leaf_value_scale,
+            )
+            request = search.reset(
+                np.asarray([position.map_seed], dtype=np.uint32),
+                np.asarray([assignment], dtype=np.int32),
             )
             for action_id in position.action_prefix:
-                result = env.step_fast(int(action_id))
-                if not bool(result[0]):
-                    raise RuntimeError("stored MCTS action was rejected during replay")
-            if env.is_done() or int(env.current_player()) != int(position.player_id):
-                raise RuntimeError("stored MCTS position no longer has its candidate turn")
-            decision = planner.decide(env)
-            previous = position.example
-            visits = np.asarray(decision.visit_counts, dtype=np.float32)
-            if visits.shape != previous.policy_target.shape:
-                raise RuntimeError("replayed MCTS action layout differs from retained target")
-            # Priors are a raw-policy fallback, not an MCTS target. Persisting
-            # them as a refreshed critical example would claim that search
-            # succeeded even when every belief particle was rejected.
+                legal = request["action_mask"][0].astype(bool)
+                if bool(request["terminated"][0]) or action_id not in request["action_id"][0, legal]:
+                    raise RuntimeError("stored MCTS action is no longer legal during replay")
+                search.step_public_policy(np.asarray([action_id], dtype=np.int32), request["state_id"], request)
             if (
-                int(decision.valid_particles) <= 0
-                or float(visits.sum()) <= 0.0
+                bool(request["terminated"][0])
+                or int(request["to_play"][0]) != position.player_id
+                or reanalysis_fingerprint(request, 0) != position.public_fingerprint
             ):
-                raise RuntimeError(
-                    "reanalysis produced no valid particle-MCTS visits"
-                )
-            visits /= max(float(visits.sum()), 1e-8)
-            tensors = stack_examples([previous], device)
-            with torch.inference_mode():
-                output = candidate(
-                    tensors["map_tokens"],
-                    tensors["global_features"],
-                    tensors["action_categorical"],
-                    tensors["action_continuous"],
-                    tensors["action_mask"],
-                    tensors["event_features"],
-                    action_history=tensors["action_history"],
-                    action_history_mask=tensors["action_history_mask"],
-                    include_belief=False,
-                )
-                # A reanalysed row must not keep the old anchor target or
-                # loss coefficient: those belonged to the checkpoint and
-                # command-line settings that created the stale row.  Anchor
-                # supervision is a current-run regulariser, so regenerate it
-                # from the current frozen anchor (or disable it explicitly).
-                anchor_value_target = 0.0
-                anchor_policy: np.ndarray | None = None
-                if anchor_model is not None and anchor_value_weight > 0.0:
-                    anchor_output = anchor_model(
-                        tensors["map_tokens"],
-                        tensors["global_features"],
-                        tensors["action_categorical"],
-                        tensors["action_continuous"],
-                        tensors["action_mask"],
-                        tensors["event_features"],
-                        action_history=tensors["action_history"],
-                        action_history_mask=tensors["action_history_mask"],
-                        include_belief=False,
-                    )
-                    anchor_value_target = float(anchor_output.value[0].item())
-                elif anchor_model is not None and anchor_policy_weight > 0.0:
-                    anchor_output = anchor_model(
-                        tensors["map_tokens"],
-                        tensors["global_features"],
-                        tensors["action_categorical"],
-                        tensors["action_continuous"],
-                        tensors["action_mask"],
-                        tensors["event_features"],
-                        action_history=tensors["action_history"],
-                        action_history_mask=tensors["action_history_mask"],
-                        include_belief=False,
-                    )
-                else:
-                    anchor_output = None
-                if anchor_output is not None and anchor_policy_weight > 0.0:
-                    anchor_policy = torch.softmax(
-                        anchor_output.policy_logits[0, : visits.size].float(), dim=-1
-                    ).cpu().numpy()
-            raw = torch.softmax(
-                output.policy_logits[0, : visits.size].float(), dim=-1
-            ).cpu().numpy()
+                raise RuntimeError("replayed public inputs differ from the retained position")
+            legal = np.flatnonzero(request["action_mask"][0])
+            ids = {int(request["action_id"][0, row]): row for row in legal}
+            stored_ids = position.legal_action_ids
+            previous = position.example
+            if (
+                len(stored_ids) != len(ids)
+                or set(stored_ids) != ids.keys()
+                or len(stored_ids) != len(previous.policy_target)
+            ):
+                raise RuntimeError("replayed MCTS action IDs differ from the retained target")
+            stored_order = np.asarray([ids[action] for action in stored_ids], dtype=np.intp)
+            raw, _ = search.direct_policy_value(request, np.asarray([0], dtype=np.int32))
+            anchor_policy = None
+            anchor_value_target = 0.0
+            if anchor_model is not None and (anchor_policy_weight > 0 or anchor_value_weight > 0):
+                anchor, value = _reference_policy_value(anchor_model, request, device, training)
+                anchor_policy = anchor[0, stored_order]
+                anchor_value_target = float(value[0]) if anchor_value_weight > 0 else 0.0
+            root = search.search(
+                request, active, root_temperature=1.0,
+                belief_temperature=mcts.belief_particle_temperature, prior_scale=1.0,
+                root_noise=False, mcts_mask=active,
+            )
+            targets, valid = _population_visit_targets(request, root, active)
+            if not valid[0]:
+                raise RuntimeError("reanalysis produced no valid particle-MCTS visits")
+            visits = targets[0, stored_order]
+            raw = raw[0, stored_order]
             top = int(visits.argmax())
             score = float(visits[top] * max(0.0, visits[top] - raw[top]))
-            if score < minimum_score or top == int(raw.argmax()):
+            if score <= 0.0 or score < minimum_score or top == int(raw.argmax()):
                 continue
-            policy_target = _blend_reanalysis_policy_target(
-                visits, anchor_policy, anchor_policy_weight
-            )
-            updated = copy.deepcopy(previous)
+            updated = copy.copy(previous)
             updated.map_seed = int(position.map_seed)
-            updated.policy_target = policy_target.astype(np.float32, copy=False)
+            updated.policy_target = _blend_reanalysis_policy_target(visits, anchor_policy, anchor_policy_weight)
             updated.critical_priority = True
             updated.critical_score = score
             updated.reanalysis_priority = True
             updated.anchor_value_target = anchor_value_target
-            updated.anchor_value_loss_weight = (
-                float(anchor_value_weight)
-                if anchor_model is not None and anchor_value_weight > 0.0
-                else 0.0
-            )
-            position.example = copy.deepcopy(updated)
+            updated.anchor_value_loss_weight = anchor_value_weight if anchor_model is not None else 0.0
+            position.example = updated
             position.refreshes += 1
             refreshed.append(updated)
-        except Exception:
-            # One replay can become invalid after a PolyEnv action-id format
-            # change.  Keep the rest of the persistent buffer usable.
+        except (BeliefRecoveryRequired, RuntimeError, ValueError):
             failed += 1
     return refreshed, failed
 
@@ -1000,7 +1006,7 @@ class RoutedPoolSearch:
             raise ValueError("leaf_value_scale must be between zero and one")
         if opponent_leaf_value_scale is not None and not 0.0 <= opponent_leaf_value_scale <= 1.0:
             raise ValueError("opponent_leaf_value_scale must be between zero and one")
-        Bardur, Imperius, MapType, SelfPlayPool = _pool_types()
+        _, _, MapType, SelfPlayPool = _pool_types()
         self.training = training
         self.mcts = mcts
         self.models = list(models)
@@ -1060,7 +1066,7 @@ class RoutedPoolSearch:
             num_envs=self.num_envs,
             seed=int(seed),
             map_size=training.map_size,
-            tribes=(Bardur, Imperius),
+            tribes=training.player_tribes,
             map_type=map_type,
             num_threads=native_threads,
             max_actions=mcts.native_max_actions,
@@ -1070,22 +1076,14 @@ class RoutedPoolSearch:
             require_all_actions=True,
         )
         self.pool.configure_search(self.max_pending_leaves, 1.0, 0, 0)
-        if self.collect_engine_action_constraints and not callable(
-            getattr(self.pool, "ismcts_belief_action_differences", None)
-        ):
-            raise RuntimeError(
-                "Installed PolyEnv is missing SelfPlayPool."
-                "ismcts_belief_action_differences required by "
-                "--engine-action-constraint-weight"
-            )
+        self._native_actor_submit = getattr(self.pool, "submit_actor_beliefs", None)
+        self._native_actor_clear = getattr(self.pool, "clear_actor_search", None)
+        self.last_particle_counts = np.zeros(self.num_envs, dtype=np.int32)
         self.request, request_owners = _allocate_native_buffers(
             self.pool, "belief_batch_spec", self.device
         )
         self.root, root_owners = _allocate_native_buffers(
             self.pool, "root_policy_spec", self.device
-        )
-        self.all_players, all_player_owners = _allocate_native_buffers(
-            self.pool, "all_player_belief_batch_spec", self.device
         )
         leaf_capacity = self.num_envs * self.max_pending_leaves
         self.leaves, leaf_owners = _allocate_native_buffers(
@@ -1110,7 +1108,6 @@ class RoutedPoolSearch:
         self._buffer_owners = (
             request_owners,
             root_owners,
-            all_player_owners,
             leaf_owners,
             completed_owners,
         )
@@ -1216,9 +1213,8 @@ class RoutedPoolSearch:
             action_types = features[active_rows]
             action_kind = action_types[:, :, 0]
             tile_action = action_types[:, :, 8]
-            damage = action_types[:, :, 15]
             strategic = (
-                ((action_kind == 1) & (damage > 0))
+                (action_kind == 1)
                 | ((action_kind == 8) & np.isin(tile_action, (10, 11, 12, 14)))
             ) & legal
             strategic_rows = active_rows[strategic.any(axis=1)]
@@ -1439,6 +1435,7 @@ class RoutedPoolSearch:
         particle_count: int,
         base_temperature: float,
         attempt: int,
+        recovery_cycle: int = 0,
     ) -> np.ndarray:
         maps = np.asarray(request["map_tokens"], dtype=np.int32)
         result = np.empty(
@@ -1475,7 +1472,17 @@ class RoutedPoolSearch:
                 dtype=torch.long,
                 device=self.device,
             )
+            public_keys = []
+            for row in selected_rows:
+                digest = blake2b(digest_size=8)
+                for name in ("map_tokens", "state", "visible_action_history", "visible_action_history_mask"):
+                    digest.update(np.asarray(request[name][row]).tobytes())
+                public_keys.append(int.from_bytes(digest.digest(), "little"))
             for particle in range(particle_count):
+                generators = [belief_generator(
+                    self.device, int(request["map_seed"][row]), int(request["to_play"][row]),
+                    key, recovery_cycle, attempt, particle,
+                ) for row, key in zip(selected_rows, public_keys)]
                 completed = model.sample_completed_map_batch_from_belief_logits(
                     tensors.map_tokens,
                     output.belief_logits,
@@ -1484,121 +1491,10 @@ class RoutedPoolSearch:
                     known_city_counts=city_counts,
                     action_categorical=tensors.action_categorical,
                     action_mask=tensors.action_mask,
+                    generators=generators,
                 )
                 result[local, particle] = completed.numpy().astype(np.int32, copy=False)
         return result
-
-    @torch.inference_mode()
-    def _all_player_particles(
-        self,
-        request: Mapping[str, np.ndarray],
-        particle_count: int,
-        base_temperature: float,
-        attempt: int,
-    ) -> np.ndarray:
-        maps = np.asarray(request["map_tokens"], dtype=np.int32)
-        states = np.asarray(request["state"], dtype=np.int32)
-        perspectives = np.asarray(request["belief_player"], dtype=np.int64)
-        history = np.asarray(request["visible_action_history"], dtype=np.int32)
-        history_mask = np.asarray(request["visible_action_history_mask"], dtype=bool)
-        agents = np.asarray(request["agent_id"], dtype=np.int32)
-        envs, players, tiles, fields = maps.shape
-        flat_maps = maps.reshape(envs * players, tiles, fields)
-        flat_states = states.reshape(envs * players, states.shape[-1])
-        flat_perspectives = perspectives.reshape(-1)
-        flat_history = history.reshape(envs * players, history.shape[-2], history.shape[-1])
-        flat_history_mask = history_mask.reshape(envs * players, history_mask.shape[-1])
-        flat_agents = agents.reshape(-1)
-        flat_context = flatten_player_context(request)["player_context"]
-        _validate_agents(flat_agents, len(self.models), "all-player belief packet")
-        result = np.empty(
-            (envs * players, particle_count, tiles, fields), dtype=np.int32
-        )
-        for agent in np.unique(flat_agents):
-            rows = np.flatnonzero(flat_agents == agent)
-            count = len(rows)
-            model = self.models[int(agent)]
-            map_tensor = torch.as_tensor(
-                flat_maps[rows], dtype=torch.long, device=self.device
-            )
-            categorical = torch.full(
-                (count, 1, 12), -1, dtype=torch.long, device=self.device
-            )
-            continuous = torch.zeros(
-                (count, 1, 4), dtype=torch.float32, device=self.device
-            )
-            action_mask = torch.zeros(
-                (count, 1), dtype=torch.bool, device=self.device
-            )
-            output = model(
-                map_tensor,
-                torch.as_tensor(
-                    native_global_features(
-                        {"state": flat_states[rows], "player_context": flat_context[rows]},
-                        self.training.map_size, self.training.map_type
-                    ),
-                    dtype=torch.float32,
-                    device=self.device,
-                ),
-                categorical,
-                continuous,
-                action_mask,
-                action_history=torch.as_tensor(
-                    flat_history[rows], dtype=torch.float32, device=self.device
-                ),
-                action_history_mask=torch.as_tensor(
-                    flat_history_mask[rows], dtype=torch.bool, device=self.device
-                ),
-            )
-            perspective_tensor = torch.as_tensor(
-                flat_perspectives[rows], dtype=torch.long, device=self.device
-            )
-            city_counts = torch.as_tensor(
-                flat_states[rows, 6], dtype=torch.long, device=self.device
-            )
-            for particle in range(particle_count):
-                completed = model.sample_completed_map_batch_from_belief_logits(
-                    map_tensor,
-                    output.belief_logits,
-                    temperature=particle_temperature(base_temperature, attempt, particle),
-                    perspective_players=perspective_tensor,
-                    known_city_counts=city_counts,
-                )
-                result[rows, particle] = completed.numpy().astype(np.int32, copy=False)
-        return result.reshape(envs, players, particle_count, tiles, fields)
-
-    @torch.inference_mode()
-    def _conservative_particles(
-        self,
-        request: Mapping[str, np.ndarray],
-        particle_count: int,
-    ) -> np.ndarray:
-        maps = np.asarray(request["map_tokens"], dtype=np.int32)
-        states = np.asarray(request["state"], dtype=np.int32)
-        perspectives = np.asarray(request["belief_player"], dtype=np.int64)
-        agents = np.asarray(request["agent_id"], dtype=np.int32)
-        envs, players, tiles, fields = maps.shape
-        flat_maps = maps.reshape(envs * players, tiles, fields)
-        flat_states = states.reshape(envs * players, states.shape[-1])
-        flat_perspectives = perspectives.reshape(-1)
-        flat_agents = agents.reshape(-1)
-        _validate_agents(flat_agents, len(self.models), "fallback belief packet")
-        single = np.empty_like(flat_maps)
-        for agent in np.unique(flat_agents):
-            rows = np.flatnonzero(flat_agents == agent)
-            completed = self.models[int(agent)].conservative_completed_map_batch(
-                torch.as_tensor(flat_maps[rows], dtype=torch.long, device=self.device),
-                player_count=players,
-                perspective_players=torch.as_tensor(
-                    flat_perspectives[rows], dtype=torch.long, device=self.device
-                ),
-                known_city_counts=torch.as_tensor(
-                    flat_states[rows, 6], dtype=torch.long, device=self.device
-                ),
-            )
-            single[rows] = completed.numpy().astype(np.int32, copy=False)
-        single = single.reshape(envs, players, tiles, fields)
-        return np.repeat(single[:, :, None], particle_count, axis=2)
 
     @torch.inference_mode()
     def _actor_conservative_particles(
@@ -1746,6 +1642,7 @@ class RoutedPoolSearch:
         raw_policy_only: bool = False,
         moves_played: np.ndarray | None = None,
         on_submitted_beliefs: Callable[[np.ndarray], None] | None = None,
+        belief_recovery_cycle: int = 0,
     ) -> Dict[str, np.ndarray]:
         """Run full or selective routed belief-MCTS for one vector decision.
 
@@ -1793,269 +1690,203 @@ class RoutedPoolSearch:
         # those fixed-seed evaluations remain deterministic.
         self._root_noise_enabled = bool(root_noise)
         self.counters.root_env_decisions += int(active.sum())
-        state_ids = np.asarray(request["state_id"], dtype=np.uint64)
+        self.last_particle_counts.fill(0)
         actors = np.asarray(request["to_play"], dtype=np.int64)
-        particle_count = max(1, int(self.mcts.particles))
-        self.pool.all_player_belief_requests_into(self.all_players)
-        all_players = self.all_players
-
-        def learned_rows(rows: np.ndarray, attempt: int) -> np.ndarray:
-            rows = np.asarray(rows, dtype=np.int32)
-            local_all_players = _slice_rows(all_players, rows)
-            local_particles = self._all_player_particles(
-                local_all_players, particle_count, belief_temperature, attempt
-            )
-            actor_local = np.flatnonzero(active[rows])
-            if actor_local.size:
-                actor_rows = rows[actor_local]
-                completed = self._actor_particles(
-                    request,
-                    actor_rows,
-                    particle_count,
-                    belief_temperature,
-                    attempt,
-                )
-                local_particles[actor_local, actors[actor_rows]] = completed
-            return local_particles
-
-        all_rows = np.arange(self.num_envs, dtype=np.int32)
-        particles = np.ascontiguousarray(learned_rows(all_rows, 0))
-        (
-            initial_action_rejected_rows,
-            initial_action_rejected_mask,
-            initial_action_rejected_particles,
-            initial_action_diagnostics,
-        ) = ismcts_action_difference_rejections(self.pool, state_ids, particles)
-        candidate_active = active & (
-            np.asarray(request["agent_id"], dtype=np.int32) == 0
+        candidate_active = active & (np.asarray(request["agent_id"], dtype=np.int32) == 0)
+        # Calibration measures the full proposed particle budget. Mixed raw
+        # rows need only their public policy and never submit a hypothesis.
+        sampled = candidate_active if raw_policy_only else mcts_mask
+        rows = np.flatnonzero(sampled)
+        if not rows.size:
+            return self._public_roots(request, direct_policy, direct_value)
+        configured_count = max(1, int(self.mcts.particles))
+        particle_count = configured_count if raw_policy_only else self.effective_particle_count
+        maps = np.asarray(request["map_tokens"], dtype=np.int32)
+        particles = np.repeat(maps[:, None], particle_count, axis=1)
+        particles[rows] = self._actor_particles(
+            request, rows, particle_count, belief_temperature, 0, belief_recovery_cycle,
         )
-        self.counters.belief_action_equivalence_checked_particles += int(
-            candidate_active.sum() * particle_count
-        )
-        candidate_rows = np.flatnonzero(candidate_active)
-        rejected_candidates = initial_action_rejected_mask[
-            candidate_rows, actors[candidate_rows]
-        ]
-        if raw_policy_only and candidate_rows.size:
-            # The action diff may be empty when a proposed world cannot even
-            # be built. Count those proposals as failures of calibration too.
-            _, native_rejected_mask, _, native_diagnostics = ismcts_rejected_envs(
-                self.pool, state_ids, particles, submit_failed=False
-            )
-            rejected_candidates |= native_rejected_mask[
-                candidate_rows, actors[candidate_rows]
-            ]
-            self._record_particle_diagnostics(
-                request,
-                candidate_rows,
-                actors[candidate_rows],
-                particles[candidate_rows, actors[candidate_rows]],
-                rejected_candidates,
-                initial_action_diagnostics,
-                native_diagnostics,
-                moves_played,
-            )
-        self.counters.belief_action_equivalence_rejected_particles += int(
-            rejected_candidates.sum()
-        )
-        self._capture_engine_action_constraints(
-            initial_action_diagnostics, active, actors, request
-        )
+        rejected, diagnostics = actor_belief_rejections(self.pool, request, particles, sampled)
+        candidate_rows = np.flatnonzero(candidate_active & sampled)
+        self.counters.belief_action_equivalence_checked_particles += int(candidate_rows.size * particle_count)
+        self.counters.belief_action_equivalence_rejected_particles += int(rejected[candidate_rows].sum())
+        self.counters.belief_action_equivalence_rejected_envs += int(rejected[candidate_rows].any(axis=1).sum())
+        self._capture_engine_action_constraints(diagnostics, sampled, actors, request)
         if raw_policy_only:
-            assert direct_policy is not None and direct_value is not None
-            self.counters.belief_action_equivalence_rejected_envs += int(
-                rejected_candidates.any(axis=1).sum()
-            )
-            return {
-                "action_id": request["action_id"],
-                "action_mask": request["action_mask"],
-                "state_id": state_ids,
-                "policy": direct_policy,
-                "root_value": direct_value,
-            }
-        # A particle which changes the active player's public action set is
-        # not merely a root-display issue: its descendants would be searched
-        # in an impossible world. ``root_shield`` may remap a completed root
-        # policy, but cannot undo visits already backed up through that world.
-        # Therefore every particle entering MCTS must be action-equivalent in
-        # both modes. The modes differ only in the final public-root mapping.
-        require_action_equivalence = True
-        submitted = False
-        last_error: ValueError | None = None
-        rejected_rows = all_rows
-        retry_pending_envs = 0
-        diagnostics: tuple[Mapping[str, Any], ...] = ()
-        has_acceptance_mask = callable(
-            getattr(self.pool, "ismcts_belief_acceptance_mask", None)
-        )
+            if candidate_rows.size:
+                self._record_particle_diagnostics(
+                    request, candidate_rows, actors[candidate_rows], particles[candidate_rows],
+                    rejected[candidate_rows], diagnostics, (), moves_played,
+                )
+            return self._public_roots(request, direct_policy, direct_value)
+
         for attempt in range(self.belief_retries + 1):
-            if attempt == 0:
-                action_rejected_rows = initial_action_rejected_rows
-                action_rejected_mask = initial_action_rejected_mask
-                action_rejected_particles = initial_action_rejected_particles
-                action_diagnostics = initial_action_diagnostics
-            else:
-                (
-                    action_rejected_rows,
-                    action_rejected_mask,
-                    action_rejected_particles,
-                    action_diagnostics,
-                ) = ismcts_action_difference_rejections(
-                    self.pool, state_ids, particles
-                )
-            if require_action_equivalence and action_rejected_rows.size:
-                retry_pending_envs = int(action_rejected_rows.size)
-                diagnostics = action_diagnostics
-                last_error = ValueError(
-                    "ismcts_belief_action_differences rejected action-mismatched particles"
-                )
-                self.counters.belief_action_equivalence_rejected_envs += int(
-                    action_rejected_rows.size
-                )
-                self.counters.belief_rejections += int(action_rejected_rows.size)
-                self.counters.belief_rejected_envs += int(action_rejected_rows.size)
-                self.counters.belief_rejected_particles += int(
-                    action_rejected_particles
-                )
-                if attempt < self.belief_retries:
-                    self.counters.belief_retries += int(action_rejected_rows.size)
-                    self.counters.belief_resampled_envs += int(action_rejected_rows.size)
-                    fresh = learned_rows(action_rejected_rows, attempt + 1)
-                    replace_rejected_particles(
-                        particles, action_rejected_rows, action_rejected_mask, fresh
-                    )
-                    continue
-                rejected_rows = action_rejected_rows
-                rejected_mask = action_rejected_mask
+            rejected_rows = np.flatnonzero(rejected.any(axis=1))
+            if not rejected_rows.size:
                 break
-            if has_acceptance_mask:
-                rejected_rows, rejected_mask, rejected_particles, diagnostics = ismcts_rejected_envs(
-                    self.pool, state_ids, particles, submit_failed=False
-                )
-                if rejected_rows.size:
-                    retry_pending_envs = int(rejected_rows.size)
-                    last_error = ValueError(
-                        "ismcts_belief_acceptance_mask rejected learned particles"
-                    )
-                    self.counters.belief_rejections += int(rejected_rows.size)
-                    self.counters.belief_rejected_envs += int(rejected_rows.size)
-                    self.counters.belief_rejected_particles += int(rejected_particles)
-                    if attempt < self.belief_retries:
-                        self.counters.belief_retries += int(rejected_rows.size)
-                        self.counters.belief_resampled_envs += int(rejected_rows.size)
-                        fresh = learned_rows(rejected_rows, attempt + 1)
-                        replace_rejected_particles(
-                            particles, rejected_rows, rejected_mask, fresh
-                        )
-                        continue
-                    break
-            try:
-                self.pool.submit_beliefs(state_ids, particles)
-                submitted = True
-                if attempt:
-                    self.counters.belief_retry_successes += retry_pending_envs
+            self.counters.belief_rejections += int(rejected_rows.size)
+            self.counters.belief_rejected_envs += int(rejected_rows.size)
+            self.counters.belief_rejected_particles += int(rejected.sum())
+            if attempt == self.belief_retries:
                 break
-            except ValueError as error:
-                last_error = error
-                rejected_rows, rejected_mask, rejected_particles, diagnostics = ismcts_rejected_envs(
-                    self.pool, state_ids, particles
+            self.counters.belief_retries += int(rejected_rows.size)
+            self.counters.belief_resampled_envs += int(rejected_rows.size)
+            fresh = self._actor_particles(
+                request, rejected_rows, particle_count, belief_temperature,
+                attempt + 1, belief_recovery_cycle,
+            )
+            particles[rejected] = fresh[rejected[rejected_rows]]
+            rejected, diagnostics = actor_belief_rejections(self.pool, request, particles, sampled)
+            self.counters.belief_retry_successes += int((~rejected[rejected_rows].any(axis=1)).sum())
+
+        if rejected.any():
+            # Keep each valid draw. Use the conservative world only when a
+            # root has exhausted every sampled hypothesis.
+            failed_rows = np.flatnonzero(sampled & rejected.all(axis=1))
+            if failed_rows.size:
+                self.counters.belief_conservative_attempts += int(failed_rows.size)
+                particles[failed_rows, :1] = self._actor_conservative_particles(request, failed_rows, 1)
+                check = np.zeros(self.num_envs, dtype=bool)
+                check[failed_rows] = True
+                fallback_rejected, fallback_details = actor_belief_rejections(
+                    self.pool, request, particles[:, :1], check,
                 )
-                retry_pending_envs = int(rejected_rows.size)
-                self.counters.belief_rejections += int(rejected_rows.size)
-                self.counters.belief_rejected_envs += int(rejected_rows.size)
-                self.counters.belief_rejected_particles += int(rejected_particles)
-                if attempt < self.belief_retries:
-                    self.counters.belief_retries += int(rejected_rows.size)
-                    self.counters.belief_resampled_envs += int(rejected_rows.size)
-                    fresh = learned_rows(rejected_rows, attempt + 1)
-                    replace_rejected_particles(
-                        particles, rejected_rows, rejected_mask, fresh
+                remaining = np.flatnonzero(fallback_rejected[:, 0])
+                if remaining.size:
+                    raise BeliefRecoveryRequired(
+                        remaining, "Routed SelfPlayPool rejected all actor beliefs and the conservative fallback",
+                        fallback_details,
                     )
-        if not submitted:
-            fallback_target_rows = rejected_rows.copy()
-            fallback_target_count = int(fallback_target_rows.size)
-            self.counters.belief_conservative_attempts += fallback_target_count
-            fallback_rows = self._conservative_particles(
-                _slice_rows(all_players, fallback_target_rows), particle_count
-            )
-            active_fallback = self._actor_conservative_particles(
-                request, fallback_target_rows, particle_count
-            )
-            fallback_actors = np.asarray(request["to_play"], dtype=np.int64)[
-                fallback_target_rows
-            ]
-            fallback_rows[
-                np.arange(fallback_target_count), fallback_actors
-            ] = active_fallback
-            replace_rejected_particles(
-                particles, fallback_target_rows, rejected_mask, fallback_rows
-            )
-            fallback_error: ValueError | None = None
-            fallback_preflight_rejected = False
-            if require_action_equivalence:
-                (
-                    rejected_rows,
-                    rejected_mask,
-                    rejected_particles,
-                    diagnostics,
-                ) = ismcts_action_difference_rejections(self.pool, state_ids, particles)
-                if rejected_rows.size:
-                    fallback_preflight_rejected = True
-                    fallback_error = ValueError(
-                        "ismcts_belief_action_differences rejected conservative particles"
-                    )
-                    self.counters.belief_action_equivalence_rejected_envs += int(
-                        rejected_rows.size
-                    )
-                    self.counters.belief_rejections += int(rejected_rows.size)
-                    self.counters.belief_rejected_envs += int(rejected_rows.size)
-                    self.counters.belief_rejected_particles += int(rejected_particles)
-            if has_acceptance_mask:
-                if fallback_error is None:
-                    rejected_rows, rejected_mask, rejected_particles, diagnostics = ismcts_rejected_envs(
-                        self.pool, state_ids, particles, submit_failed=False
-                    )
-                    if rejected_rows.size:
-                        fallback_preflight_rejected = True
-                        fallback_error = ValueError(
-                            "ismcts_belief_acceptance_mask rejected conservative particles"
-                        )
-                        self.counters.belief_rejections += int(rejected_rows.size)
-                        self.counters.belief_rejected_envs += int(rejected_rows.size)
-                        self.counters.belief_rejected_particles += int(rejected_particles)
-            if fallback_error is None:
-                try:
-                    self.pool.submit_beliefs(state_ids, np.ascontiguousarray(particles))
-                    submitted = True
-                    self.counters.belief_fallback_rows += fallback_target_count
-                except ValueError as error:
-                    fallback_error = error
-            if fallback_error is not None:
-                error = fallback_error
-                if not fallback_preflight_rejected:
-                    rejected_rows, rejected_mask, rejected_particles, diagnostics = ismcts_rejected_envs(
-                        self.pool, state_ids, particles
-                    )
-                    self.counters.belief_rejections += int(rejected_rows.size)
-                    self.counters.belief_rejected_envs += int(rejected_rows.size)
-                    self.counters.belief_rejected_particles += int(rejected_particles)
-                kind = _belief_rejection_kind(error, diagnostics)
-                original = f"; learned error={last_error}" if last_error is not None else ""
-                diagnostic_text = _compact_belief_diagnostics(diagnostics)
-                detail = f"; diagnostics={diagnostic_text}" if diagnostic_text else ""
-                raise BeliefRecoveryRequired(
-                    rejected_rows,
-                    "Routed SelfPlayPool rejected both learned and conservative "
-                    f"beliefs ({kind}): {error}{original}{detail}",
-                    diagnostics,
-                ) from error
+                self.counters.belief_fallback_rows += int(failed_rows.size)
+                rejected[failed_rows, 0] = False
+            for row in np.flatnonzero(rejected.any(axis=1)):
+                valid = particles[row, ~rejected[row]]
+                particles[row, rejected[row]] = valid[np.arange(rejected[row].sum()) % len(valid)]
 
         if on_submitted_beliefs is not None:
             on_submitted_beliefs(particles)
-        return self._search_submitted_roots(
-            request, mcts_mask, root_temperature, prior_scale,
-            direct_rows, direct_policy, direct_value,
+        return self.search_actor_worlds(
+            request, particles, mcts_mask, root_temperature=root_temperature,
+            prior_scale=prior_scale, direct_rows=direct_rows,
+            direct_policy=direct_policy, direct_value=direct_value,
         )
+
+    @property
+    def effective_particle_count(self) -> int:
+        # Each independent tree needs one expansion before a child can be
+        # visited. Reserve a child visit per world when the budget permits.
+        return min(max(1, int(self.mcts.particles)), max(1, int(self.mcts.simulations) // 2))
+
+    def _public_roots(self, request, policy, value) -> dict[str, np.ndarray]:
+        mask = np.asarray(request["action_mask"])
+        return {
+            "action_id": request["action_id"], "action_mask": mask,
+            "state_id": request["state_id"], "agent_id": request["agent_id"],
+            "root_player": request["to_play"],
+            "total_legal_action_count": request["total_legal_action_count"],
+            "action_truncated": request["action_truncated"],
+            "policy": policy if policy is not None else np.zeros(mask.shape, dtype=np.float32),
+            "root_value": value if value is not None else np.zeros(self.num_envs, dtype=np.float32),
+            "visit_count": np.zeros(mask.shape, dtype=np.int32),
+            "root_visit_count": np.zeros(self.num_envs, dtype=np.int32),
+        }
+
+    def search_actor_worlds(
+        self, request: Mapping[str, np.ndarray], worlds: np.ndarray, search_mask: np.ndarray,
+        *, root_temperature: float, prior_scale: float = 0.0,
+        direct_rows: np.ndarray | None = None, direct_policy: np.ndarray | None = None,
+        direct_value: np.ndarray | None = None,
+    ) -> dict[str, np.ndarray]:
+        """Search independent actor determinizations and combine their visits.
+
+        Every descendant uses the map, game facts and observation of that
+        simulated world. The native search never reads a real opponent packet.
+        """
+        mask = np.asarray(search_mask, dtype=bool)
+        worlds = np.asarray(worlds, dtype=np.int32)
+        if mask.shape != (self.num_envs,):
+            raise ValueError("search mask must have one entry per environment")
+        if (worlds.ndim != 4 or worlds.shape[0] != self.num_envs or worlds.shape[1] < 1
+                or worlds.shape[2:] != np.asarray(request["map_tokens"]).shape[1:]):
+            raise ValueError("actor worlds must have shape [env, particle, tile, feature]")
+        if not mask.any():
+            return self._public_roots(request, direct_policy, direct_value)
+        if direct_rows is None:
+            direct_rows = np.zeros(self.num_envs, dtype=bool)
+        particle_count = min(worlds.shape[1], self.effective_particle_count)
+        simulations = max(1, int(self.mcts.simulations))
+        base_budget, extra = divmod(simulations, particle_count)
+        state_ids = np.ascontiguousarray(request["state_id"], dtype=np.uint64)
+        selected = np.ascontiguousarray(mask, dtype=np.uint8)
+        legacy_snapshot = None
+        if self._native_actor_submit is None and not mask.all():
+            # Unsearched slots are required by the legacy submit ABI only.
+            # They are excluded from leaf selection and their public actions
+            # are substituted before the root packet reaches the model.
+            legacy_snapshot = self.pool.legacy_step_snapshot(state_ids, request)
+        combined = None
+        values = np.zeros(self.num_envs, dtype=np.float64)
+        priors = np.zeros(request["action_mask"].shape, dtype=np.float64)
+        try:
+            for particle in range(particle_count):
+                completed = np.ascontiguousarray(worlds[:, particle], dtype=np.int32)
+                if self._native_actor_submit is not None:
+                    self._native_actor_submit(state_ids, completed, selected)
+                else:
+                    if legacy_snapshot is not None:
+                        completed = completed.copy()
+                        completed[~mask] = legacy_snapshot[~mask]
+                    self.pool.submit_beliefs(state_ids, completed)
+                budget = base_budget + int(particle < extra)
+                result = self._search_submitted_roots(
+                    request, mask, root_temperature if particle_count == 1 else 1.0, prior_scale,
+                    direct_rows, direct_policy, direct_value, simulations=budget,
+                )
+                if particle_count == 1:
+                    return result
+                values[mask] += result["root_value"][mask] * result["root_visit_count"][mask]
+                priors[mask] += result["policy"][mask]
+                if combined is None:
+                    combined = {name: data.copy() for name, data in result.items()}
+                else:
+                    combined["visit_count"][mask] += result["visit_count"][mask]
+                    combined["root_visit_count"][mask] += result["root_visit_count"][mask]
+                if particle + 1 < particle_count:
+                    self._clear_actor_search(state_ids)
+        except Exception:
+            if self.pool.search_active:
+                self.pool.abort_search()
+                self._clear_actor_search(state_ids)
+            raise
+        finally:
+            # Expose the true number of distinct hypotheses, including when
+            # retries exhausted and a valid world had to be repeated.
+            for row in np.flatnonzero(mask):
+                self.last_particle_counts[row] = len({world.tobytes() for world in worlds[row, :particle_count]})
+
+        assert combined is not None
+        for row in np.flatnonzero(mask):
+            legal = np.flatnonzero(combined["action_mask"][row])
+            visits = combined["visit_count"][row, legal].astype(np.float64)
+            fallback = priors[row, legal]
+            if root_temperature <= 1e-5:
+                choices = np.flatnonzero(visits == visits.max())
+                weights = np.zeros(len(legal), dtype=np.float64)
+                weights[choices[int(fallback[choices].argmax())]] = 1.0
+            elif visits.max() > 0:
+                weights = (visits / visits.max()) ** (1.0 / root_temperature)
+            else:
+                weights = fallback
+            combined["policy"][row, legal] = weights / weights.sum()
+            combined["root_value"][row] = values[row] / max(1, int(combined["root_visit_count"][row]))
+        return combined
+
+    def _clear_actor_search(self, state_ids: np.ndarray) -> None:
+        if self._native_actor_clear is not None:
+            self._native_actor_clear(state_ids)
+        else:
+            scratch = {}
+            self.pool.step_into_checked(np.full(self.num_envs, -1, dtype=np.int32), state_ids, scratch)
 
     def _search_submitted_roots(
         self,
@@ -2066,11 +1897,14 @@ class RoutedPoolSearch:
         direct_rows: np.ndarray,
         direct_policy: np.ndarray | None,
         direct_value: np.ndarray | None,
+        *,
+        simulations: int | None = None,
     ) -> Dict[str, np.ndarray]:
+        simulations = self.mcts.simulations if simulations is None else simulations
         waves = 0
         if mcts_mask.any():
             waves = 1 + int(
-                np.ceil(max(0, self.mcts.simulations - 1) / self.max_pending_leaves)
+                np.ceil(max(0, simulations - 1) / self.max_pending_leaves)
             )
         self._root_candidate_action_ids = {}
         for wave in range(waves):
@@ -2080,7 +1914,7 @@ class RoutedPoolSearch:
             # wave was always allowed a full ``max_pending_leaves`` batch:
             # e.g. simulations=2 and pending=8 could do 1 + 8 expansions.
             leaves_per_root = _mcts_leaf_wave_capacity(
-                self.mcts.simulations,
+                simulations,
                 self.max_pending_leaves,
                 wave,
             )
@@ -2110,7 +1944,7 @@ class RoutedPoolSearch:
             self.counters.leaf_rows += leaf_count
             if leaf_count == 0:
                 break
-            self._expand_leaves(leaf_buffers, leaf_count, prior_scale)
+            self._evaluate_search_wave(request, leaf_buffers, leaf_count, prior_scale)
         self._capture_root_candidates = False
         self.pool.root_policy_into(
             self.root, temperature=root_temperature, public_request=request,
@@ -2181,24 +2015,25 @@ class RoutedPoolSearch:
             )
         return self.root
 
+    def _evaluate_search_wave(self, request, leaves, leaf_count, prior_scale):
+        batch = {name: value[:leaf_count] for name, value in leaves.items()}
+        envs = np.asarray(batch["env_id"], dtype=np.int64)
+        if self._capture_root_candidates:
+            overlay_actor_root_features(batch, request)
+        elif self._native_actor_submit is None:
+            # Older bindings carry the real opponent's compact journal. Drop
+            # that channel when the actor changes, preserving root-side history.
+            opponent = np.asarray(batch["to_play"]) != np.asarray(request["to_play"])[envs]
+            for name in ("visible_action_history", "visible_action_history_mask", "visible_action_history_length"):
+                if name in batch:
+                    batch[name][opponent] = 0
+        self._expand_leaves(batch, leaf_count, prior_scale)
+
     def step_public_policy(
-        self,
-        actions: np.ndarray,
-        state_ids: np.ndarray,
-        request: dict[str, np.ndarray],
+        self, actions: np.ndarray, state_ids: np.ndarray, request: dict[str, np.ndarray],
     ) -> None:
-        """Advance already chosen public actions in the pinned SelfPlayPool."""
-        # The binding requires a submitted root even for a checked live step.
-        # Install a single exact snapshot only after the raw actions have been
-        # chosen, preserve the actor's view, then step immediately. Never use
-        # this snapshot for inference, particle diagnostics or tree expansion.
-        public_map = request["map_tokens"]
-        visible = public_map[..., 0] == 1
-        snapshot = self.pool.belief_targets_numpy(state_ids)
-        snapshot[..., 0] = public_map[..., 0]
-        snapshot[visible] = public_map[visible]
-        self.pool.submit_beliefs(state_ids, np.ascontiguousarray(snapshot))
-        self.pool.step_into_checked(actions, state_ids, request)
+        """Advance checked live actions without evaluating a hidden snapshot."""
+        self.pool.step_public_into_checked(actions, state_ids, request)
 
     def drain_completed(self) -> Dict[str, np.ndarray]:
         count = int(self.pool.drain_completed_into(self.completed))
@@ -2212,13 +2047,15 @@ def _sample_active_rows(
     rng: np.random.Generator | Sequence[np.random.Generator],
     *,
     temperature: float | np.ndarray,
-    exploration_rate: float,
+    exploration_rate: float | np.ndarray,
 ) -> np.ndarray:
     """Choose MCTS actions, with optional visible strategic exploration."""
     policies = np.asarray(root["policy"], dtype=np.float64)
     mask = np.asarray(root["action_mask"], dtype=bool)
     features = np.asarray(request["action_features"], dtype=np.int64)
     selected = np.full(policies.shape[0], -1, dtype=np.int64)
+    temperatures = np.broadcast_to(temperature, selected.shape)
+    exploration_rates = np.broadcast_to(exploration_rate, selected.shape)
     for env in active_rows:
         row_rng = rng if isinstance(rng, np.random.Generator) else rng[env]
         count = int(mask[env].sum())
@@ -2230,26 +2067,8 @@ def _sample_active_rows(
             weights.fill(1.0 / count)
         else:
             weights /= total
-        row_temperature = (
-            float(np.asarray(temperature)[env])
-            if np.asarray(temperature).ndim
-            else float(temperature)
-        )
-        if row_temperature <= 1e-5:
-            row = int(weights.argmax())
-        else:
-            # Keep at least the maximum weight at one even at low temperature.
-            sampled = np.power(weights / weights.max(), 1.0 / row_temperature)
-            sampled_total = float(sampled.sum())
-            # Do not divide by an arbitrary epsilon: at low positive
-            # temperatures a valid distribution can have a sum below 1e-8,
-            # and NumPy correctly rejects the resulting non-distribution.
-            row = (
-                int(weights.argmax())
-                if not np.isfinite(sampled_total) or sampled_total <= 0.0
-                else int(row_rng.choice(count, p=sampled / sampled_total))
-            )
-        if exploration_rate > 0.0 and row_rng.random() < exploration_rate:
+        row = sample_action_weights(weights, float(temperatures[env]), row_rng)
+        if exploration_rates[env] > 0.0 and row_rng.random() < exploration_rates[env]:
             action = features[env, :count]
             bias = (
                 ((action[:, 0] == 8) & (action[:, 8] == 14)).astype(np.float64) * 4.0
@@ -2379,7 +2198,9 @@ def _next_evaluation_replacement_seed(
 
 
 def _evaluation_belief_retries(belief_retries: int) -> int:
-    return max(_EVALUATION_MIN_BELIEF_RETRIES, 16 * int(belief_retries))
+    if belief_retries < 0:
+        raise ValueError("belief_retries must be non-negative")
+    return int(belief_retries)
 
 
 def evaluate_matches_pool(
@@ -2393,12 +2214,14 @@ def evaluate_matches_pool(
     max_pending_leaves: int = 4,
     visible_action_history: int = 0,
     belief_retries: int = 4,
+    belief_recovery_cycles: int = _EVALUATION_POSITION_RECOVERY_CYCLES,
     belief_action_mode: str = "strict",
     model_a_uses_mcts: bool = True,
     model_b_uses_mcts: bool = True,
     zero_leaf_values: bool = False,
     leaf_value_scale: float = 1.0,
     opponent_leaf_value_scale: float | None = None,
+    prior_scale: float = 0.0,
     map_seeds: Sequence[int] | None = None,
     excluded_map_seeds: Sequence[int] = (),
     replace_failed_pairs: bool = True,
@@ -2410,6 +2233,7 @@ def evaluate_matches_pool(
     model_b_search_random_actions: int | None = None,
     model_a_label: str = "model A",
     model_b_label: str = "model B",
+    turn_reply: TurnReplyConfig | None = None,
 ) -> Dict[str, Any]:
     """Run deterministic paired evaluation on a supplied or generated map set.
 
@@ -2427,17 +2251,26 @@ def evaluate_matches_pool(
     ``zero_leaf_values`` is shorthand for a default scale of zero.
     Terminal backups are still handled by PolyEnv.
 
+    The default ``prior_scale=0`` disables handcrafted search priors.
+
     ``excluded_map_seeds`` reserves maps which must never be used as a
     recovery replacement.  Callers use it to keep an invalid evaluation pair
     from being silently replaced with a map used by any training collection.
 
     ``action_callback`` observes the public positions and chosen action IDs
     before each step in fixed-pair evaluation, without extra inference.
+
+    ``turn_reply`` refines close decisions from model A's MCTS at turn starts.
+    It uses the same accepted hypotheses and leaves the native visit counts alone.
     """
     if games < 2 or games % 2:
         raise ValueError("games must be positive and even for paired evaluation")
     if max_envs < 2:
         raise ValueError("max_envs must be at least two")
+    if belief_recovery_cycles < 1:
+        raise ValueError("belief_recovery_cycles must be positive")
+    if not np.isfinite(prior_scale) or prior_scale < 0:
+        raise ValueError("prior_scale must be finite and non-negative")
     if belief_action_mode not in {"strict", "root_shield"}:
         raise ValueError("belief_action_mode must be 'strict' or 'root_shield'")
     raw_only = not (model_a_uses_mcts or model_b_uses_mcts)
@@ -2445,6 +2278,8 @@ def evaluate_matches_pool(
         raise ValueError("action collection requires fixed pairs")
     if decision_callback is not None and (model_b_uses_mcts or replace_failed_pairs):
         raise ValueError("decision collection requires a raw model B and fixed pairs")
+    if turn_reply is not None and (not model_a_uses_mcts or model_b_uses_mcts or replace_failed_pairs):
+        raise ValueError("turn-reply evaluation requires MCTS model A, raw model B and fixed pairs")
     fixed_map_seeds = None
     if map_seeds is not None:
         fixed_map_seeds = np.asarray(map_seeds, dtype=np.uint32)
@@ -2465,13 +2300,8 @@ def evaluate_matches_pool(
     if model_b_top < 0 or model_b_random < 0:
         raise ValueError("model B MCTS candidate counts must not be negative")
     seed_everything(training.seed)
-    # Keep the paired map and player slots fixed during recovery. Evaluation
-    # gets extra independent stochastic belief attempts before an exhausted
-    # pair is discarded and replaced by another deterministic held-out map.
-    # A strict 100-game gate cannot have the same small retry budget as data
-    # collection: even a rare 0.1% exhausted position would invalidate most
-    # long evaluations. Only rejected particles are regenerated, so this high
-    # ceiling has negligible cost on normal positions.
+    # Recovery samples new attempts on the same position. Keep the retry
+    # budget explicit so an evaluation cannot silently run longer than planned.
     evaluation_belief_retries = _evaluation_belief_retries(belief_retries)
     totals: Dict[str, Any] = {
         "games": float(games),
@@ -2486,6 +2316,11 @@ def evaluate_matches_pool(
         "model_a_decisions": 0.0,
         "moves": 0.0,
         "evaluation_seed": float(training.seed),
+        "mcts_root_temperature": 0.0,
+        "mcts_belief_particle_temperature": float(mcts.belief_particle_temperature),
+        "mcts_belief_retries": float(evaluation_belief_retries),
+        "mcts_belief_recovery_cycles": float(belief_recovery_cycles),
+        "mcts_prior_scale": float(prior_scale),
     }
     scores: list[float] = []
     completed_game_rows: list[Dict[str, Any]] = []
@@ -2537,6 +2372,13 @@ def evaluate_matches_pool(
                 leaf_value_scale=leaf_value_scale,
                 opponent_leaf_value_scale=opponent_leaf_value_scale,
             )
+            reply = None
+            if turn_reply is not None:
+                from ..evaluation.turn_reply import MCTSTurnReply
+
+                if search._native_actor_submit is None:
+                    raise RuntimeError("turn-reply evaluation requires actor-only PolyEnv from integrations/README.md")
+                reply = MCTSTurnReply((model_a, model_b), search.device, training, seeds, turn_reply, visible_action_history)
             request = search.reset(seeds, assignments)
             done = np.zeros(count, dtype=bool)
             moves = np.zeros(count, dtype=np.int32)
@@ -2562,6 +2404,7 @@ def evaluate_matches_pool(
                     | ((agent_ids == 1) & bool(model_b_uses_mcts))
                 )
                 raw_policy = raw_value = None
+                accepted_worlds = [] if reply is not None else None
                 if decision_callback is not None:
                     raw_policy, raw_value = search.direct_policy_value(request, np.flatnonzero(active))
                 try:
@@ -2577,16 +2420,20 @@ def evaluate_matches_pool(
                             request,
                             active,
                             mcts_mask=mcts_mask,
+                            prior_scale=prior_scale,
+                            recovery_cycles=belief_recovery_cycles,
                             **(
                                 {"direct_policy": raw_policy, "direct_value": raw_value}
                                 if decision_callback is not None else {}
                             ),
+                            **(
+                                {"on_submitted_beliefs": accepted_worlds.append}
+                                if accepted_worlds is not None else {}
+                            ),
                         )
                         evaluation_position_recovery_cycles += len(recovery_failures)
                 except BeliefRecoveryRequired as error:
-                    evaluation_position_recovery_cycles += (
-                        _EVALUATION_POSITION_RECOVERY_CYCLES
-                    )
+                    evaluation_position_recovery_cycles += belief_recovery_cycles
                     pair_rows = _evaluation_pair_rows(error.env_ids, count)
                     if pair_rows.size == 0:
                         # A malformed diagnostic must not abort a multi-hour
@@ -2681,6 +2528,10 @@ def evaluate_matches_pool(
                     temperature=0.0,
                     exploration_rate=0.0,
                 )
+                if reply is not None and accepted_worlds:
+                    started = perf_counter()
+                    reply.refine(request, root, active, action_rows, accepted_worlds[-1])
+                    reply.stats["refinement_seconds"] += perf_counter() - started
                 actions = np.full(count, -1, dtype=np.int32)
                 actions[active_rows] = np.asarray(root["action_id"], dtype=np.int32)[
                     active_rows, action_rows[active_rows]
@@ -2698,9 +2549,9 @@ def evaluate_matches_pool(
                 candidate_decisions[candidate_turns] += 1
                 totals["model_a_decisions"] += float(candidate_turns.sum())
                 if model_a_uses_mcts:
-                    particle_count = max(1, int(mcts.particles))
-                    candidate_particles[candidate_turns] += particle_count
-                    totals["model_a_particles"] += float(candidate_turns.sum() * particle_count)
+                    used_particles = search.last_particle_counts[candidate_turns]
+                    candidate_particles[candidate_turns] += used_particles
+                    totals["model_a_particles"] += float(used_particles.sum())
                 city_by_env, capital_by_env = native_capture_flags(
                     request, action_rows, active
                 )
@@ -2712,6 +2563,10 @@ def evaluate_matches_pool(
                         opponent_city_captures[env] += int(city_by_env[env])
                         opponent_capital_captures[env] += int(capital_by_env[env])
                 state_ids = np.asarray(root["state_id"], dtype=np.uint64)
+                if reply is not None:
+                    started = perf_counter()
+                    reply.advance(request, actions, active)
+                    reply.stats["mirror_seconds"] += perf_counter() - started
                 if raw_only:
                     search.step_public_policy(actions, state_ids, request)
                 else:
@@ -2773,6 +2628,10 @@ def evaluate_matches_pool(
                 progress.update(unfinished)
                 progress_counted[:] = True
             routing.add(search.counters)
+            if reply is not None:
+                for name, value in reply.stats.items():
+                    key = f"turn_reply_{name}"
+                    totals[key] = totals.get(key, 0) + value
             progress.set_postfix(
                 wins=int(totals["model_a_wins"]),
                 draws=int(totals["draws"]),
@@ -2857,6 +2716,7 @@ def train_population_pool(
     optimisation_screen_games: int = 0,
     optimisation_screen_max_regression: float = 0.10,
     offline_collection: bool = False,
+    value_target_kind: str = "terminal",
     belief_only: bool = False,
     value_belief_heads_only: bool = False,
     raw_policy_only: bool = False,
@@ -2865,6 +2725,8 @@ def train_population_pool(
     visible_action_history: int = 0,
     belief_retries: int = 4,
     belief_action_mode: str = "strict",
+    leaf_value_scale: float = 1.0,
+    opponent_leaf_value_scale: float | None = None,
     max_envs: int = 128,
     game_callback: GameCallback | None = None,
     reserved_seeds: Sequence[int] = (),
@@ -2924,8 +2786,8 @@ def train_population_pool(
         raise ValueError(
             "engine_action_constraint_replay_fraction must be between zero and one"
         )
-    if mcts.belief_particle_temperature < 0.0:
-        raise ValueError("belief_particle_temperature must not be negative")
+    if not 0 <= training.exploration_rate <= 1:
+        raise ValueError("exploration_rate must be between zero and one")
     if reanalysis_capacity < 1:
         raise ValueError("reanalysis_capacity must be positive")
     if reanalysis_max_bytes < 1:
@@ -2938,6 +2800,8 @@ def train_population_pool(
         raise ValueError("optimisation_screen_games must be a non-negative even number")
     if optimisation_screen_max_regression < 0.0:
         raise ValueError("optimisation_screen_max_regression must be non-negative")
+    if value_target_kind not in {"terminal", "td-lambda"}:
+        raise ValueError("value_target_kind must be 'terminal' or 'td-lambda'")
     if not 0.0 <= reanalysis_replay_fraction <= 1.0:
         raise ValueError("reanalysis_replay_fraction must be between zero and one")
     if reanalysis_positions and reanalysis_path is None:
@@ -2967,6 +2831,15 @@ def train_population_pool(
     seed_everything(training.seed)
     device = select_device(training.device)
     run = run or TrainingRun.create("runs", "population_self_play_pool")
+    value_target_training = (
+        replace(training, shaping_target_weight=0.0, reward_discount=1.0, td_lambda=1.0)
+        if value_target_kind == "terminal"
+        else replace(
+            training,
+            reward_discount=float(np.clip(training.reward_discount, 0.0, 1.0)),
+            td_lambda=float(np.clip(training.td_lambda, 0.0, 1.0)),
+        )
+    )
     run.write_config(
         training=training,
         model=model_config,
@@ -3001,21 +2874,17 @@ def train_population_pool(
                 optimisation_screen_max_regression
             ),
             "offline_collection": offline_collection,
+            "value_target_kind": value_target_kind,
+            "value_target_td_lambda": value_target_training.td_lambda,
+            "value_target_reward_discount": value_target_training.reward_discount,
+            "value_target_shaping_weight": value_target_training.shaping_target_weight,
             "belief_only": belief_only,
             "value_belief_heads_only": value_belief_heads_only,
             "raw_policy_only": raw_policy_only,
             "belief_action_mode": belief_action_mode,
+            "leaf_value_scale": leaf_value_scale,
+            "opponent_leaf_value_scale": opponent_leaf_value_scale,
         },
-    )
-    value_target_training = (
-        replace(
-            training,
-            shaping_target_weight=0.0,
-            reward_discount=1.0,
-            td_lambda=1.0,
-        )
-        if offline_collection
-        else training
     )
     candidate.to(device)
     # Calibration must not silently degrade the champion's policy/value via
@@ -3049,6 +2918,8 @@ def train_population_pool(
     if replay_examples:
         replay.extend(list(replay_examples)[-training.replay_capacity:])
     rng = np.random.default_rng(training.seed ^ 0x91A6E)
+    opponent_rng = np.random.default_rng(random_stream_seed(training.seed, 0))
+    selection_rng = np.random.default_rng(random_stream_seed(training.seed, 1))
     reanalysis_store = (
         PersistentReanalyseBuffer(
             reanalysis_path,
@@ -3062,10 +2933,17 @@ def train_population_pool(
     reanalysis_refreshed = 0
     reanalysis_failed = 0
     reanalysis_reserved_excluded = 0
+    reanalysis_incompatible = 0
+    opponent_fingerprints = [model_fingerprint(model) for model in frozen] if reanalysis_store else []
     if reanalysis_store is not None and reanalysis_positions:
+        opponents_by_identity = dict(zip(opponent_fingerprints, frozen))
+        compatible = [position for position in reanalysis_store.positions if _reanalysis_compatible(
+            position, training, visible_action_history, opponents_by_identity
+        )]
+        reanalysis_incompatible = len(reanalysis_store.positions) - len(compatible)
         selected_reanalysis, reanalysis_reserved_excluded = (
             _sample_reanalysis_positions_excluding_reserved(
-                reanalysis_store.positions,
+                compatible,
                 reanalysis_positions,
                 rng,
                 reserved_seed_set,
@@ -3082,6 +2960,13 @@ def train_population_pool(
             anchor_model=anchor_model,
             anchor_policy_weight=anchor_policy_weight,
             anchor_value_weight=anchor_value_weight,
+            opponents=opponents_by_identity,
+            num_threads=num_threads,
+            max_pending_leaves=max_pending_leaves,
+            belief_retries=belief_retries,
+            belief_action_mode=belief_action_mode,
+            leaf_value_scale=leaf_value_scale,
+            opponent_leaf_value_scale=opponent_leaf_value_scale,
         )
         replay.extend(reanalysed)
         reanalysis_refreshed = len(reanalysed)
@@ -3091,6 +2976,9 @@ def train_population_pool(
     terminal_count = 0
     truncated_count = 0
     examples_count = reanalysis_refreshed
+    fresh_policy_targets = 0
+    invalid_search_targets = 0
+    noncritical_policy_targets_masked = 0
     decisions = 0
     anchor_decisions = 0
     anchor_agreements = 0
@@ -3100,7 +2988,6 @@ def train_population_pool(
     mcts_raw_l1_sum = 0.0
     critical_decisions = 0
     critical_score_sum = 0.0
-    discarded_noncritical_examples = 0
     total_moves = 0
     score_sum = 0.0
     opponent_stats = [
@@ -3122,6 +3009,7 @@ def train_population_pool(
     optimisation_screen_best_score: float | None = None
     optimisation_screen_model_state: dict[str, torch.Tensor] | None = None
     optimisation_screen_optimiser_state: dict[str, Any] | None = None
+    optimisation_checkpoint_updates = 0
 
     def cpu_model_state() -> dict[str, torch.Tensor]:
         return {
@@ -3144,6 +3032,7 @@ def train_population_pool(
         return clone(optimiser.state_dict())
 
     def restore_verified_screen_state() -> None:
+        nonlocal updates
         if (
             optimisation_screen_model_state is None
             or optimisation_screen_optimiser_state is None
@@ -3153,7 +3042,9 @@ def train_population_pool(
         # PyTorch casts optimiser tensors to their parameter devices while
         # loading.  Keeping the snapshot on CPU therefore avoids a second
         # GPU-sized AdamW copy between blocks.
-        optimiser.load_state_dict(optimisation_screen_optimiser_state)
+        optimiser.load_state_dict(copy.deepcopy(optimisation_screen_optimiser_state))
+        updates = optimisation_checkpoint_updates
+        del losses[updates:]
 
     def evaluate_optimisation_screen() -> dict[str, Any] | None:
         """Cheap fixed-arena raw gate used between optimisation blocks.
@@ -3174,19 +3065,20 @@ def train_population_pool(
             ),
             2,
         )
-        return evaluate_direct_matches(
-            candidate,
-            anchor_model,
-            device,
-            replace(training, seed=screen_seed),
-            int(optimisation_screen_games),
-            map_seeds=screen_seeds,
-            model_a_label="candidate block screen",
-            model_b_label="frozen anchor",
-            visible_action_history=visible_action_history,
-            num_threads=num_threads,
-            max_actions=mcts.native_max_actions,
-        )
+        with isolated_rng():
+            return evaluate_direct_matches(
+                candidate,
+                anchor_model,
+                device,
+                replace(training, seed=screen_seed),
+                int(optimisation_screen_games),
+                map_seeds=screen_seeds,
+                model_a_label="candidate block screen",
+                model_b_label="frozen anchor",
+                visible_action_history=visible_action_history,
+                num_threads=num_threads,
+                max_actions=mcts.native_max_actions,
+            )
 
     def memory_metrics() -> dict[str, float]:
         if device.type != "cuda":
@@ -3204,6 +3096,12 @@ def train_population_pool(
         if callable(event):
             event(phase, **details)
 
+    def screen_score(result: Mapping[str, Any] | None) -> float | None:
+        if result is None or not bool(result.get("valid", 0.0)):
+            return None
+        score = float(result.get("model_a_score", float("nan")))
+        return score if 0.0 <= score <= 1.0 else None
+
     def optimise_block(count: int, *, phase: str) -> int:
         """Optimise a bounded block and surface its actual lifetime clearly."""
         nonlocal updates, optimisation_blocks, optimisation_rollbacks
@@ -3212,7 +3110,10 @@ def train_population_pool(
         nonlocal optimisation_screen_invalid, optimisation_screen_score
         nonlocal optimisation_screen_best_score
         nonlocal optimisation_screen_model_state, optimisation_screen_optimiser_state
-        completed = 0
+        nonlocal optimisation_checkpoint_updates
+        start_updates = updates
+        if count <= 0 or len(replay) < training.batch_size:
+            return 0
         if (
             optimisation_screen_games > 0
             and anchor_model is not None
@@ -3220,18 +3121,18 @@ def train_population_pool(
         ):
             initial_screen = evaluate_optimisation_screen()
             optimisation_screen_attempts += 1
-            if initial_screen is not None and bool(initial_screen.get("valid", 0.0)):
-                optimisation_screen_score = float(initial_screen["model_a_score"])
-                optimisation_screen_best_score = optimisation_screen_score
-            else:
+            initial_score = screen_score(initial_screen)
+            if initial_score is None:
                 optimisation_screen_invalid += 1
-            # Even when the baseline arena itself is temporarily invalid,
-            # retain a coherent rollback point for a later finite/numerical
-            # failure in this same generation.
+                return 0
+            optimisation_screen_score = initial_score
+            optimisation_screen_best_score = initial_score
+        if optimisation_screen_model_state is None:
             optimisation_screen_model_state = cpu_model_state()
             optimisation_screen_optimiser_state = cpu_optimizer_state()
-        while completed < count and len(replay) >= training.batch_size:
-            block = min(int(optimisation_block_updates), count - completed)
+            optimisation_checkpoint_updates = updates
+        while updates - start_updates < count:
+            block = min(int(optimisation_block_updates), count - (updates - start_updates))
             record_event(
                 "optimise",
                 block=optimisation_blocks + 1,
@@ -3262,16 +3163,14 @@ def train_population_pool(
                     critical_replay_fraction,
                     reanalysis_replay_fraction,
                     training.engine_action_constraint_replay_fraction,
+                    balance_reservations=not belief_only,
                 )
                 result = train_batch(
                     candidate, optimiser, stack_examples(batch, device), training
                 )
                 optimisation_attempted += 1
                 if not all(np.isfinite(value) for value in result.values()):
-                    # train_batch normally catches numerical issues before the
-                    # optimiser step.  If a future loss violates that
-                    # contract, stop the block instead of treating NaN as
-                    # evidence of a useful candidate.
+                    restore_verified_screen_state()
                     optimisation_rollbacks += 1
                     record_event(
                         "rollback",
@@ -3279,12 +3178,72 @@ def train_population_pool(
                         reason="non_finite_training_metric",
                         updates_retained=updates,
                     )
-                    return completed
+                    return updates - start_updates
+                result.update(
+                    batch_policy_fraction=sum(row.policy_loss_weight > 0.0 for row in batch) / len(batch),
+                    batch_value_fraction=sum(row.value_loss_weight > 0.0 for row in batch) / len(batch),
+                    batch_critical_fraction=sum(row.critical_priority for row in batch) / len(batch),
+                    batch_reanalysis_fraction=sum(row.reanalysis_priority for row in batch) / len(batch),
+                )
                 losses.append(result)
                 block_losses.append(result)
                 updates += 1
-                completed += 1
             optimisation_blocks += 1
+            if optimisation_screen_games > 0 and anchor_model is not None:
+                screen = evaluate_optimisation_screen()
+                optimisation_screen_attempts += 1
+                score = screen_score(screen)
+                if score is None:
+                    optimisation_screen_invalid += 1
+                    optimisation_rollbacks += 1
+                    restore_verified_screen_state()
+                    record_event(
+                        "optimisation_screen_invalid",
+                        block=optimisation_blocks,
+                        reason=(
+                            "screen unavailable"
+                            if screen is None
+                            else str(screen.get("invalid_reason", "invalid"))
+                        ),
+                        updates_retained=updates,
+                    )
+                    return updates - start_updates
+                else:
+                    optimisation_screen_score = score
+                    if (
+                        optimisation_screen_best_score is not None
+                        and optimisation_screen_score
+                        < optimisation_screen_best_score
+                        - float(optimisation_screen_max_regression)
+                    ):
+                        restore_verified_screen_state()
+                        optimisation_screen_rollbacks += 1
+                        optimisation_rollbacks += 1
+                        record_event(
+                            "rollback",
+                            source=phase,
+                            reason="raw_policy_screen_regression",
+                            block=optimisation_blocks,
+                            score=optimisation_screen_score,
+                            best_score=optimisation_screen_best_score,
+                            updates_retained=updates,
+                        )
+                        print(
+                            "population optimise rollback | "
+                            f"block={optimisation_blocks} | "
+                            f"screen={optimisation_screen_score:.4f} | "
+                            f"best={optimisation_screen_best_score:.4f}",
+                            flush=True,
+                        )
+                        return updates - start_updates
+                    if (
+                        optimisation_screen_best_score is None
+                        or optimisation_screen_score > optimisation_screen_best_score
+                    ):
+                        optimisation_screen_best_score = optimisation_screen_score
+            optimisation_screen_model_state = cpu_model_state()
+            optimisation_screen_optimiser_state = cpu_optimizer_state()
+            optimisation_checkpoint_updates = updates
             means = {
                 f"block_{key}": float(np.mean([row[key] for row in block_losses]))
                 for key in block_losses[0]
@@ -3308,59 +3267,7 @@ def train_population_pool(
                 updates_attempted=optimisation_attempted,
                 updates_retained=updates,
             )
-            if optimisation_screen_games > 0 and anchor_model is not None:
-                screen = evaluate_optimisation_screen()
-                optimisation_screen_attempts += 1
-                if screen is None or not bool(screen.get("valid", 0.0)):
-                    optimisation_screen_invalid += 1
-                    record_event(
-                        "optimisation_screen_invalid",
-                        block=optimisation_blocks,
-                        reason=(
-                            "screen unavailable"
-                            if screen is None
-                            else str(screen.get("invalid_reason", "invalid"))
-                        ),
-                    )
-                else:
-                    optimisation_screen_score = float(screen["model_a_score"])
-                    if (
-                        optimisation_screen_best_score is not None
-                        and optimisation_screen_score
-                        < optimisation_screen_best_score
-                        - float(optimisation_screen_max_regression)
-                    ):
-                        restore_verified_screen_state()
-                        optimisation_screen_rollbacks += 1
-                        optimisation_rollbacks += 1
-                        record_event(
-                            "rollback",
-                            source=phase,
-                            reason="raw_policy_screen_regression",
-                            block=optimisation_blocks,
-                            score=optimisation_screen_score,
-                            best_score=optimisation_screen_best_score,
-                            updates_retained=updates - block,
-                        )
-                        print(
-                            "population optimise rollback | "
-                            f"block={optimisation_blocks} | "
-                            f"screen={optimisation_screen_score:.4f} | "
-                            f"best={optimisation_screen_best_score:.4f}",
-                            flush=True,
-                        )
-                        updates -= block
-                        completed -= block
-                        del losses[-block:]
-                        return completed
-                    if (
-                        optimisation_screen_best_score is None
-                        or optimisation_screen_score > optimisation_screen_best_score
-                    ):
-                        optimisation_screen_best_score = optimisation_screen_score
-                    optimisation_screen_model_state = cpu_model_state()
-                    optimisation_screen_optimiser_state = cpu_optimizer_state()
-        return completed
+        return updates - start_updates
 
     def optimise_until(target: int) -> None:
         nonlocal updates
@@ -3402,8 +3309,9 @@ def train_population_pool(
             count = min(int(max_envs), games - start)
             game_indices = np.arange(start, start + count, dtype=np.int64)
             seeds = (training.seed + game_indices).astype(np.uint32)
-            opponent_indices = rng.choice(len(frozen), size=count, p=weights).astype(np.int32)
+            opponent_indices = opponent_rng.choice(len(frozen), size=count, p=weights).astype(np.int32)
             candidate_players = (game_indices % 2).astype(np.int32)
+            exploration_schedule = 1.0 - game_indices / max(1, games)
             assignments = np.empty((count, 2), dtype=np.int32)
             for env in range(count):
                 opponent_agent = 1 + int(opponent_indices[env])
@@ -3422,6 +3330,8 @@ def train_population_pool(
                 belief_retries=belief_retries,
                 seed=int(seeds[0]),
                 belief_action_mode=belief_action_mode,
+                leaf_value_scale=leaf_value_scale,
+                opponent_leaf_value_scale=opponent_leaf_value_scale,
                 collect_engine_action_constraints=(
                     training.engine_action_constraint_weight > 0.0
                 ),
@@ -3430,7 +3340,7 @@ def train_population_pool(
             pending: list[tuple[TrainingExample | None, int, float] | None] = [None] * count
             trajectories: list[list[Transition]] = [[] for _ in range(count)]
             action_prefixes: list[list[int]] = [[] for _ in range(count)]
-            critical_prefixes: list[dict[int, tuple[int, ...]]] = [
+            critical_positions: list[dict[int, ReanalysePosition]] = [
                 {} for _ in range(count)
             ]
             done = np.zeros(count, dtype=bool)
@@ -3463,21 +3373,10 @@ def train_population_pool(
                     finished = _finish_trajectory(
                         trajectories[env], value_target_training, exact
                     )
-                    if critical_only:
-                        original_count = len(finished)
-                        finished = [
-                            example
-                            for example in finished
-                            if example.policy_loss_weight <= 0.0
-                            or example.critical_priority
-                        ]
-                        discarded_noncritical_examples += (
-                            original_count - len(finished)
-                        )
                     if exact is not None:
                         for example in finished:
-                            prefix = critical_prefixes[env].get(id(example))
-                            if prefix is not None:
+                            saved_position = critical_positions[env].get(id(example))
+                            if saved_position is not None:
                                 map_seed = int(seeds[env])
                                 if map_seed in reserved_seed_set:
                                     reanalysis_reserved_rejected += 1
@@ -3486,19 +3385,7 @@ def train_population_pool(
                                     # reanalysis store share immutable arrays.
                                     # Reanalysis later replaces only its
                                     # policy target on a new example.
-                                    reanalysis_saved += int(reanalysis_store.add(
-                                        ReanalysePosition(
-                                            example=example,
-                                            map_seed=map_seed,
-                                            action_prefix=prefix,
-                                            player_id=int(example.player_id),
-                                            map_size=int(training.map_size),
-                                            map_type=str(training.map_type),
-                                            visible_action_history=int(
-                                                visible_action_history
-                                            ),
-                                        )
-                                    ))
+                                    reanalysis_saved += int(reanalysis_store.add(saved_position))
                     replay.extend(finished)
                     examples_count += len(finished)
                     trajectories[env].clear()
@@ -3531,7 +3418,7 @@ def train_population_pool(
                         fraction=selective_mcts_fraction,
                         minimum_envs=selective_mcts_minimum_envs,
                         audit_fraction=selective_mcts_audit_fraction,
-                        rng=rng,
+                        rng=selection_rng,
                     )
                 try:
                     root = search.search(
@@ -3544,8 +3431,8 @@ def train_population_pool(
                         # 1.0 action temperature create noisy, action-
                         # inconsistent belief particles.
                         belief_temperature=mcts.belief_particle_temperature,
-                        prior_scale=curriculum,
-                        root_noise=True,
+                        prior_scale=1.0,
+                        root_noise=bool(mcts_mask.any()),
                         mcts_mask=mcts_mask,
                         direct_policy=direct_policy,
                         direct_value=direct_value,
@@ -3572,22 +3459,11 @@ def train_population_pool(
                         finished = _finish_trajectory(
                             trajectories[int(env)], value_target_training, None
                         )
-                        if critical_only:
-                            original_count = len(finished)
-                            finished = [
-                                example
-                                for example in finished
-                                if example.policy_loss_weight <= 0.0
-                                or example.critical_priority
-                            ]
-                            discarded_noncritical_examples += (
-                                original_count - len(finished)
-                            )
                         replay.extend(finished)
                         examples_count += len(finished)
                         trajectories[int(env)].clear()
                         action_prefixes[int(env)].clear()
-                        critical_prefixes[int(env)].clear()
+                        critical_positions[int(env)].clear()
                         pending[int(env)] = None
                         records.pop(int(env), None)
                     search.counters.belief_discarded_prefixes += discarded_prefixes
@@ -3644,16 +3520,27 @@ def train_population_pool(
                         ) from error
                     continue
                 active_rows = np.flatnonzero(active)
+                actors = np.asarray(request["to_play"], dtype=np.int32)
+                move_rngs = [
+                    np.random.default_rng(random_stream_seed(
+                        training.seed, 2, seeds[env], candidate_players[env],
+                        moves[env], actors[env], int(mcts_mask[env]),
+                    ))
+                    for env in range(count)
+                ]
                 action_rows = _sample_active_rows(
                     root,
                     request,
                     active_rows,
-                    rng,
-                    temperature=np.asarray(
+                    move_rngs,
+                    temperature=np.where(
+                        mcts_mask,
                         [self_play_temperature(mcts, int(move)) for move in moves],
-                        dtype=np.float64,
+                        mcts.raw_rollout_temperature,
                     ),
-                    exploration_rate=training.exploration_rate * curriculum,
+                    exploration_rate=exploration_schedule * np.where(
+                        mcts_mask, mcts.post_search_exploration_rate, training.exploration_rate,
+                    ),
                 )
                 root_agents = np.asarray(request["agent_id"], dtype=np.int32)
                 candidate_rows = active_rows[root_agents[active_rows] == 0]
@@ -3661,6 +3548,13 @@ def train_population_pool(
                 if candidate_rows.size:
                     candidate_request = _slice_rows(request, candidate_rows)
                     candidate_root = _slice_rows(root, candidate_rows)
+                    scheduled_mcts = mcts_mask[candidate_rows]
+                    visit_targets, searched = _population_visit_targets(
+                        candidate_request, candidate_root, scheduled_mcts
+                    )
+                    invalid_search_targets += int((scheduled_mcts & ~searched).sum())
+                    candidate_root["policy"] = visit_targets
+                    legal = np.asarray(candidate_request["action_mask"], dtype=bool)
                     state_ids = np.asarray(request["state_id"], dtype=np.uint64)
                     belief_targets = np.asarray(
                         search.pool.belief_targets_numpy(state_ids), dtype=np.int32
@@ -3671,52 +3565,29 @@ def train_population_pool(
                         anchor_policy_weight > 0.0 or anchor_value_weight > 0.0
                     ):
                         anchor_policy, anchor_value = _reference_policy_value(
-                            anchor_model,
-                            candidate_request,
-                            device,
-                            training,
+                            anchor_model, candidate_request, device, training
                         )
                         measured = _policy_distance(
-                            np.asarray(candidate_root["policy"], dtype=np.float32),
-                            anchor_policy,
-                            np.asarray(candidate_root["action_mask"], dtype=bool),
+                            visit_targets[searched], anchor_policy[searched], legal[searched]
                         )
                         anchor_decisions += measured[0]
                         anchor_agreements += measured[1]
                         anchor_l1_sum += measured[2]
                     raw_candidate_policy = None
-                    if critical_decision_fraction > 0.0 or selective_mcts:
-                        # Direct rows already contain their raw policy in the
-                        # hybrid root.  Run this extra reference forward only
-                        # for MCTS rows, where it measures the actual search
-                        # improvement instead of spending GPU time twice.
-                        candidate_mcts_local = mcts_mask[candidate_rows]
-                        raw_candidate_policy = np.asarray(
-                            candidate_root["policy"], dtype=np.float32
-                        ).copy()
-                        if candidate_mcts_local.any():
-                            candidate.eval()
-                            raw_candidate_policy[candidate_mcts_local] = _reference_policy(
-                                candidate,
-                                _slice_rows(
-                                    candidate_request,
-                                    np.flatnonzero(candidate_mcts_local),
-                                ),
-                                device,
-                                training,
-                            )
-                            measured = _policy_distance(
-                                np.asarray(
-                                    candidate_root["policy"], dtype=np.float32
-                                )[candidate_mcts_local],
-                                raw_candidate_policy[candidate_mcts_local],
-                                np.asarray(
-                                    candidate_root["action_mask"], dtype=bool
-                                )[candidate_mcts_local],
-                            )
-                            mcts_raw_decisions += measured[0]
-                            mcts_raw_agreements += measured[1]
-                            mcts_raw_l1_sum += measured[2]
+                    if searched.any() and (critical_decision_fraction > 0.0 or selective_mcts):
+                        candidate.eval()
+                        raw_candidate_policy = _reference_policy(
+                            candidate,
+                            _slice_rows(candidate_request, np.flatnonzero(searched)),
+                            device,
+                            training,
+                        )
+                        measured = _policy_distance(
+                            visit_targets[searched], raw_candidate_policy, legal[searched]
+                        )
+                        mcts_raw_decisions += measured[0]
+                        mcts_raw_agreements += measured[1]
+                        mcts_raw_l1_sum += measured[2]
                     candidate_examples = _root_examples(
                         candidate_request,
                         candidate_root,
@@ -3735,53 +3606,47 @@ def train_population_pool(
                     )
                     if raw_candidate_policy is not None:
                         marked, critical_batch_score = _mark_critical_mcts_examples(
-                            candidate_examples,
-                            np.asarray(
-                                candidate_root["policy"], dtype=np.float32
-                            ),
+                            [candidate_examples[index] for index in np.flatnonzero(searched)],
+                            visit_targets[searched],
                             raw_candidate_policy,
-                            np.asarray(
-                                candidate_root["action_mask"], dtype=bool
-                            ),
+                            legal[searched],
                             fraction=critical_decision_fraction,
                             minimum_score=critical_minimum_score,
                         )
                         critical_decisions += marked
                         critical_score_sum += critical_batch_score
-                    if selective_mcts:
-                        # The selective scheduler has already paid for these
-                        # roots.  Retain every selected candidate MCTS target
-                        # for policy learning; otherwise the legacy
-                        # disagreement threshold can leave an early run with
-                        # virtually no policy supervision at all.
-                        for local, example in enumerate(candidate_examples):
-                            if mcts_mask[int(candidate_rows[local])]:
-                                example.critical_priority = True
                     root_values = np.asarray(root["root_value"], dtype=np.float32)
-                    for env, example in zip(candidate_rows, candidate_examples):
-                        # Preserve the actual per-slot map provenance.  The
-                        # calibration reservoir may survive into a run with a
-                        # different held-out seed schedule.
+                    for env, example, has_teacher in zip(candidate_rows, candidate_examples, searched):
                         example.map_seed = int(seeds[int(env)])
-                        if not mcts_mask[int(env)]:
-                            # A raw policy target is only an action source,
-                            # never an outcome-improved policy teacher. Keep
-                            # its belief/value supervision but mask policy
-                            # cross-entropy, including value bootstrap games.
+                        if has_teacher and critical_only and not example.critical_priority:
+                            noncritical_policy_targets_masked += 1
+                        if not has_teacher or (critical_only and not example.critical_priority):
                             example.policy_loss_weight = 0.0
+                        else:
+                            fresh_policy_targets += 1
                         example.bootstrap_value = float(root_values[env])
                         examples_by_env[int(env)] = example
-                        if example.critical_priority:
-                            critical_prefixes[int(env)][id(example)] = tuple(
-                                action_prefixes[int(env)]
+                        if example.critical_priority and reanalysis_store is not None:
+                            legal_ids = request["action_id"][env, request["action_mask"][env].astype(bool)]
+                            critical_positions[int(env)][id(example)] = ReanalysePosition(
+                                example=example,
+                                map_seed=int(example.map_seed),
+                                action_prefix=tuple(action_prefixes[int(env)]),
+                                player_id=int(example.player_id),
+                                map_size=int(training.map_size),
+                                map_type=str(training.map_type),
+                                visible_action_history=int(visible_action_history),
+                                player_tribes=tuple(training.player_tribes),
+                                legal_action_ids=tuple(map(int, legal_ids)),
+                                public_fingerprint=reanalysis_fingerprint(request, int(env)),
+                                opponent_fingerprint=opponent_fingerprints[int(opponent_indices[env])],
                             )
                     decisions += len(candidate_examples)
                 rewards = (
                     np.zeros(active_rows.size, dtype=np.float32)
-                    if offline_collection
+                    if value_target_training.shaping_target_weight == 0.0
                     else _dense_shaped_rewards(request, active_rows, action_rows)
                 )
-                actors = np.asarray(request["to_play"], dtype=np.int32)
                 for offset, env in enumerate(active_rows):
                     example = examples_by_env.get(int(env))
                     if example is not None:
@@ -3857,7 +3722,7 @@ def train_population_pool(
                 ),
                 critical_mcts_replay_fraction=critical_replay_fraction,
                 critical_mcts_only=float(critical_only),
-                discarded_noncritical_examples=discarded_noncritical_examples,
+                noncritical_policy_targets_masked=noncritical_policy_targets_masked,
                 reanalysis_loaded=reanalysis_loaded,
                 reanalysis_refreshed=reanalysis_refreshed,
                 reanalysis_failed=reanalysis_failed,
@@ -3930,6 +3795,10 @@ def train_population_pool(
     if replay_snapshot_callback is not None:
         replay_snapshot_callback(replay.snapshot())
     summary: Dict[str, Any] = {
+        "value_target_kind": value_target_kind,
+        "value_target_td_lambda": value_target_training.td_lambda,
+        "value_target_reward_discount": value_target_training.reward_discount,
+        "value_target_shaping_weight": value_target_training.shaping_target_weight,
         "population_pool_games": float(games),
         "population_pool_terminals": float(terminal_count),
         "population_pool_truncated": float(truncated_count),
@@ -3969,6 +3838,9 @@ def train_population_pool(
         ),
         "population_pool_completion_rate": float(completed_count / max(1, games)),
         "population_pool_candidate_decisions": float(decisions),
+        "population_pool_fresh_policy_targets": float(fresh_policy_targets),
+        "population_pool_invalid_search_targets": float(invalid_search_targets),
+        "population_pool_noncritical_policy_targets_masked": float(noncritical_policy_targets_masked),
         "population_pool_anchor_policy_weight": float(
             anchor_policy_weight if anchor_model is not None else 0.0
         ),
@@ -3996,9 +3868,7 @@ def train_population_pool(
             critical_replay_fraction
         ),
         "population_pool_critical_only": float(critical_only),
-        "population_pool_discarded_noncritical_examples": float(
-            discarded_noncritical_examples
-        ),
+        "population_pool_discarded_noncritical_examples": 0.0,
         "population_pool_critical_mcts_selection_fraction": float(
             critical_decision_fraction
         ),
@@ -4017,6 +3887,7 @@ def train_population_pool(
         "population_pool_offline_collection": float(offline_collection),
         "population_pool_reanalysis_loaded": float(reanalysis_loaded),
         "population_pool_reanalysis_refreshed": float(reanalysis_refreshed),
+        "population_pool_reanalysis_incompatible": float(reanalysis_incompatible),
         "population_pool_reanalysis_failed": float(reanalysis_failed),
         "population_pool_reanalysis_reserved_excluded": float(
             reanalysis_reserved_excluded

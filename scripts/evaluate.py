@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
+from dataclasses import asdict
 from pathlib import Path
 
 from _bootstrap import add_local_source_root
@@ -16,6 +18,7 @@ from polybot.infrastructure.device import select_device
 from polybot.infrastructure.model_io import load_model
 from polybot.training.cli import add_environment_options, print_summary, training_config_from_args
 from polybot.training.routed_self_play_pool import evaluate_matches_pool
+from polybot.training.run_artifacts import _jsonable
 
 
 def _map_seed_group(value: str) -> tuple[int, ...]:
@@ -36,7 +39,7 @@ def main() -> None:
     parser.add_argument(
         "--mode",
         choices=(
-            "mcts", "flat", "mcts-vs-raw", "mcts-diagnostics",
+            "mcts", "flat", "mcts-vs-raw", "mcts-turn-reply", "mcts-diagnostics",
             "mcts-value-ablation", "mcts-value-diagnostics", "mcts-first-divergence", "mcts-value-matrix",
             "mcts-branch-agreement", "mcts-value-regression", "mcts-value-disagreements",
         ),
@@ -44,6 +47,15 @@ def main() -> None:
         help="Evaluate search, raw policy, search gain, or belief/value diagnostics (leaf scales 1, 0.25, 0)",
     )
     parser.add_argument("--games", type=int, default=10, help="Game count outside mcts-value-matrix")
+    parser.add_argument(
+        "--map-seeds", type=_map_seed_group,
+        help="Distinct maps for mcts-vs-raw or mcts-turn-reply, played in both seats",
+    )
+    parser.add_argument("--json-out", type=Path, help="Also write the evaluation report as JSON")
+    parser.add_argument(
+        "--require-native-actor-search", action="store_true",
+        help="Require the PolyEnv build with masked actor-only search and public checked stepping",
+    )
     parser.add_argument("--branch-pairs", type=Path, help="Saved train_value.py pair JSONL for mcts-branch-agreement")
     parser.add_argument("--branch-positions", type=int, default=6, help="Maximum branch pairs to collect or replay")
     parser.add_argument("--disagreement-output", type=Path, help="New output directory for mcts-value-disagreements")
@@ -74,6 +86,49 @@ def main() -> None:
     )
     parser.add_argument("--simulations", type=int, default=32)
     parser.add_argument("--particles", type=int, default=2)
+    parser.add_argument(
+        "--belief-particle-temperature", type=float,
+        help="Belief sampling temperature (default: 0.15 for mcts-turn-reply, 0 otherwise)",
+    )
+    parser.add_argument(
+        "--leaf-value-scale", type=float, default=1.0, help="Candidate leaf value scale in paired search benchmarks",
+    )
+    parser.add_argument(
+        "--opponent-leaf-value-scale", type=float, default=1.0,
+        help="Simulated opponent leaf value scale in paired search benchmarks",
+    )
+    turn_reply_options = parser.add_argument_group("mcts-turn-reply options")
+    turn_reply_options.add_argument(
+        "--turn-reply-particles", type=int, default=1, help="Shared belief particles per comparison (default: 1)",
+    )
+    turn_reply_options.add_argument(
+        "--turn-reply-max-actions", type=int, default=24, help="Action limit per simulated branch (default: 24)",
+    )
+    turn_reply_options.add_argument(
+        "--turn-reply-turn-interval", type=int, default=3,
+        help="Minimum number of candidate turns between turn-reply comparisons (default: 3)",
+    )
+    turn_reply_options.add_argument(
+        "--turn-reply-visit-gap", type=float, default=0.25,
+        help="Maximum normalized visit gap between the two candidates (default: 0.25)",
+    )
+    turn_reply_options.add_argument(
+        "--turn-reply-min-value-gain", type=float, default=0.05,
+        help="Required value gain for changing the MCTS move (default: 0.05)",
+    )
+    turn_reply_options.add_argument(
+        "--turn-reply-third-turn-max-actions", type=int, default=0,
+        help="Action limit per branch in the third simulated turn. "
+             "A positive limit enables a third benchmark arm (default: 0)",
+    )
+    turn_reply_options.add_argument(
+        "--turn-reply-third-turn-value-gap", type=float, default=0.15,
+        help="Maximum absolute two-turn value gap that permits a third turn (default: 0.15)",
+    )
+    turn_reply_options.add_argument(
+        "--turn-reply-third-turn-min-interval", type=int, default=6,
+        help="Minimum number of candidate turns between third-turn attempts (default: 6)",
+    )
     parser.add_argument("--inference-batch-size", type=int, default=32)
     parser.add_argument(
         "--mcts-threads", type=int,
@@ -95,6 +150,7 @@ def main() -> None:
     parser.add_argument("--max-pending-leaves", type=int, default=4)
     parser.add_argument("--visible-action-history", type=int, default=32)
     parser.add_argument("--belief-retries", type=int, default=4)
+    parser.add_argument("--belief-recovery-cycles", type=int, default=2)
     parser.add_argument(
         "--strategic-prior-weight", type=float, default=0.0,
         help="Keep at 0.0 for a pure checkpoint comparison; nonzero values evaluate a hand-written curriculum.",
@@ -104,9 +160,53 @@ def main() -> None:
         help="Set to a nonzero value only when evaluating the anchored search policy.",
     )
     args = parser.parse_args()
+    turn_reply_mode = args.mode == "mcts-turn-reply"
+    paired_search_mode = turn_reply_mode or args.mode == "mcts-vs-raw"
+    if args.belief_particle_temperature is None:
+        args.belief_particle_temperature = 0.15 if turn_reply_mode else 0.0
+    if args.require_native_actor_search or turn_reply_mode:
+        from PolyEnv import SelfPlayPool
+
+        if not all(hasattr(SelfPlayPool, name) for name in (
+            "submit_actor_beliefs", "clear_actor_search", "step_public_into_checked",
+        )):
+            parser.error("install the patched PolyEnv described in integrations/README.md")
+    if args.map_seeds is not None and not paired_search_mode:
+        parser.error("--map-seeds requires --mode mcts-vs-raw or mcts-turn-reply")
+    if args.map_seeds and len(set(args.map_seeds)) != len(args.map_seeds):
+        parser.error("--map-seeds must be distinct")
+    if not paired_search_mode and (args.leaf_value_scale, args.opponent_leaf_value_scale) != (1.0, 1.0):
+        parser.error("leaf value scale options require --mode mcts-vs-raw or mcts-turn-reply")
+    if not all(0.0 <= value <= 1.0 for value in (args.leaf_value_scale, args.opponent_leaf_value_scale)):
+        parser.error("leaf value scales must be in [0, 1]")
+    if not math.isfinite(args.belief_particle_temperature) or args.belief_particle_temperature < 0:
+        parser.error("--belief-particle-temperature must be finite and nonnegative")
+    if args.belief_retries < 0 or args.belief_recovery_cycles < 1:
+        parser.error("belief retries must be nonnegative and recovery cycles must be positive")
+    if paired_search_mode and args.map_seeds is not None:
+        args.games = 2 * len(args.map_seeds)
+    if paired_search_mode and (args.games < 2 or args.games % 2):
+        parser.error(f"{args.mode} requires --map-seeds or a positive even --games count")
     diagnostic_modes = {"mcts-diagnostics", "mcts-value-diagnostics"}
     if args.mode != "mcts" and args.model_b is None:
         parser.error(f"--mode {args.mode} requires --model-b")
+    turn_reply = None
+    if turn_reply_mode:
+        from polybot.planning.turn_reply import TurnReplyConfig
+
+        try:
+            turn_reply = TurnReplyConfig(
+                particles=args.turn_reply_particles,
+                max_rollout_actions=args.turn_reply_max_actions,
+                turn_interval=args.turn_reply_turn_interval,
+                visit_gap=args.turn_reply_visit_gap,
+                min_value_gain=args.turn_reply_min_value_gain,
+                third_turn_max_actions=args.turn_reply_third_turn_max_actions,
+                third_turn_value_gap=args.turn_reply_third_turn_value_gap,
+                third_turn_min_interval=args.turn_reply_third_turn_min_interval,
+            )
+        except ValueError as error:
+            parser.error(str(error))
     if args.mode in diagnostic_modes and args.positions_per_game < 1:
         parser.error("--positions-per-game must be positive")
     if args.play_disagreement_games and args.mode != "mcts-value-diagnostics":
@@ -167,6 +267,8 @@ def main() -> None:
     training = training_config_from_args(args)
     if value_disagreements and training.seed + args.games // 2 - 1 >= 2**31:
         parser.error("the full disagreement map schedule must fit in [1, 2**31 - 1]")
+    if paired_search_mode and args.map_seeds is None and training.seed + args.games // 2 - 1 >= 2**31:
+        parser.error("the full paired map schedule must fit in [1, 2**31 - 1]")
     device = select_device(training.device)
     model_a, _ = load_model(args.model_a, device)
     model_b = load_model(args.model_b, device)[0] if args.model_b is not None else None
@@ -183,14 +285,14 @@ def main() -> None:
             num_threads=args.mcts_threads,
             max_actions=args.mcts_max_actions,
         )
-        print_summary(summary)
+        _report(summary, args.json_out)
         return
     # Greedy selection makes repeated evaluation on the same seeds comparable.
     mcts = MCTSConfig(
         simulations=args.simulations,
         particles=args.particles,
         temperature=0.0,
-        belief_particle_temperature=0.0,
+        belief_particle_temperature=args.belief_particle_temperature,
         inference_batch_size=args.inference_batch_size,
         native_threads=args.mcts_threads,
         native_max_actions=args.mcts_max_actions,
@@ -332,34 +434,52 @@ def main() -> None:
                 summary[metric] = (
                     result["model_a_score"] - baseline["model_a_score"] if valid else None
                 )
-        elif args.mode == "mcts-vs-raw":
-            seeds = [training.seed + index // 2 for index in range(args.games)]
-            pool_options.update(
-                model_b_uses_mcts=False,
-                map_seeds=seeds,
-                replace_failed_pairs=False,
-                belief_action_mode="root_shield",
+        elif paired_search_mode:
+            from polybot.evaluation.mcts_benchmark import evaluate_mcts_search_gain
+
+            seeds = args.map_seeds or tuple(range(training.seed, training.seed + args.games // 2))
+            pool_options["prior_scale"] = 1.0
+            if turn_reply is None:
+                evaluate = evaluate_mcts_search_gain
+            else:
+                from polybot.evaluation.mcts_benchmark import evaluate_mcts_turn_reply
+
+                evaluate = evaluate_mcts_turn_reply
+                pool_options["turn_reply"] = turn_reply
+            summary = evaluate(
+                model_a, model_b, training, mcts, seeds,
+                leaf_value_scale=args.leaf_value_scale,
+                opponent_leaf_value_scale=args.opponent_leaf_value_scale,
+                belief_recovery_cycles=args.belief_recovery_cycles,
+                **pool_options,
             )
-            raw = evaluate_matches_pool(
-                model_a, model_b, training, mcts, args.games,
-                model_a_uses_mcts=False, **pool_options,
-            )
-            search = evaluate_matches_pool(
-                model_a, model_b, training, mcts, args.games, **pool_options,
-            )
-            valid = (
-                bool(raw["valid"] and search["valid"])
-                and raw.get("evaluated_map_seeds") == search.get("evaluated_map_seeds") == seeds
-            )
-            summary = {
-                "raw": raw,
-                "mcts": search,
-                "score_gain": search["model_a_score"] - raw["model_a_score"] if valid else None,
+            summary["configuration"] = {
+                **summary.get("configuration", {}),
+                "simulations": mcts.simulations,
+                "particles": mcts.particles,
+                "belief_particle_temperature": mcts.belief_particle_temperature,
+                "candidate_leaf_value_scale": args.leaf_value_scale,
+                "opponent_leaf_value_scale": args.opponent_leaf_value_scale,
+                "max_moves": training.max_moves,
+                "map_type": training.map_type,
+                "map_size": training.map_size,
+                "player_tribes": list(training.player_tribes),
             }
+            if turn_reply is not None:
+                summary["configuration"]["turn_reply"] = asdict(turn_reply)
         else:
             summary = evaluate_matches_pool(
-                model_a, model_b, training, mcts, args.games, **pool_options,
+                model_a, model_b, training, mcts, args.games, prior_scale=1.0,
+                belief_recovery_cycles=args.belief_recovery_cycles, **pool_options,
             )
+    _report(summary, args.json_out)
+
+
+def _report(summary, path: Path | None) -> None:
+    summary = _jsonable(summary)
+    if path is not None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
     print_summary(summary)
 
 

@@ -19,9 +19,11 @@ from ..data.polyenv_features import (
     visible_events_or_empty,
 )
 from ..models.policy_value_belief import PolicyValueBeliefNet
+from ..training.belief_recovery import belief_generator, random_stream_seed
 from ..training.mcts_exploration import (
     add_dirichlet_noise_to_root_logits,
     mix_dirichlet_root_prior,
+    sample_action_weights,
 )
 from .batched_inference import BatchedInference, NativeLeafInference
 
@@ -120,6 +122,7 @@ class BeliefMCTS:
         event_summary_enabled: bool = True,
         root_noise: bool = False,
         root_noise_rng: np.random.Generator | None = None,
+        seed: int | None = None,
     ) -> None:
         self.model = model
         self.device = device
@@ -138,7 +141,11 @@ class BeliefMCTS:
         self.event_summary_enabled = bool(event_summary_enabled)
         # Explicit opt-in keeps evaluation and interactive MCTS deterministic.
         self.root_noise = bool(root_noise)
-        self._root_noise_rng = root_noise_rng or np.random.default_rng()
+        if seed is None:
+            seed = int(np.random.randint(0, 2**31 - 1))
+        self._root_noise_rng = root_noise_rng or np.random.default_rng(random_stream_seed(seed, 0))
+        self._move_rng = np.random.default_rng(random_stream_seed(seed, 1))
+        self._belief_rng = belief_generator(device, seed, 2) if device is not None else None
         self._reported_particle_errors: set[str] = set()
 
     def _noisy_root_priors(self, priors: Dict[int, float]) -> Dict[int, float]:
@@ -267,6 +274,7 @@ class BeliefMCTS:
                 action_history_mask=tensors.action_history_mask,
                 perspective_player=perspective,
                 known_city_count=city_count,
+                generator=self._belief_rng,
             )
 
         particles = self.inference.exclusive(sample) if self.inference is not None else sample()
@@ -314,6 +322,7 @@ class BeliefMCTS:
             known_city_count=city_count,
             action_categorical=tensors.action_categorical,
             action_mask=tensors.action_mask,
+            generator=self._belief_rng,
         )
         return priors, [particle.cpu().numpy().astype(np.int32) for particle in particles]
 
@@ -543,8 +552,9 @@ class BeliefMCTS:
         )
         evaluations = 0
         target = max(1, self.config.simulations)
+        batch_size = max(1, int(self.config.inference_batch_size))
         while evaluations < target:
-            leaves = pool.select_leaves()
+            leaves = pool.select_leaves(max_leaves=min(target - evaluations, batch_size))
             leaf_ids = np.asarray(leaves["leaf_id"])
             if leaf_ids.size == 0:
                 break
@@ -587,11 +597,8 @@ class BeliefMCTS:
         priors = np.asarray([root_priors.get(int(action), 0.0) for action in action_ids], dtype=np.float64)
         if visits.sum() == 0:
             row = int(priors.argmax())
-        elif self.config.temperature <= 1e-5:
-            row = int(visits.argmax())
         else:
-            weights = np.power(visits, 1.0 / self.config.temperature)
-            row = int(np.random.choice(len(action_ids), p=weights / weights.sum()))
+            row = sample_action_weights(visits, self.config.temperature, self._move_rng)
         return MCTSDecision(int(action_ids[row]), row, visits, priors, len(belief_envs))
 
     def _decide_python(
@@ -611,8 +618,7 @@ class BeliefMCTS:
         # authoritative observation immutable for final targets and fallback.
         root_player = int(root_packet["obs"].get("current_player", env.current_player()))
         root = SearchNode(priors=dict(root_priors), to_play=root_player)
-        simulations_per_particle = max(1, self.config.simulations // self.config.particles)
-        total_simulations = simulations_per_particle * self.config.particles
+        total_simulations = max(1, self.config.simulations)
         completed_simulations = 0
         valid_particles = 0
 
@@ -623,18 +629,24 @@ class BeliefMCTS:
             root_player=root_player,
             public_action_ids=action_ids,
         )
-        rejected_particles = len(completed_particles) - len(belief_envs)
-        completed_simulations += rejected_particles * simulations_per_particle
         valid_particles = len(belief_envs)
-        if rejected_particles and on_progress:
-            on_progress(completed_simulations, total_simulations, valid_particles)
+        if not valid_particles:
+            if on_progress:
+                on_progress(0, total_simulations, 0)
+            priors = np.asarray([root_priors.get(int(action), 0.0) for action in action_ids])
+            row = int(priors.argmax())
+            return MCTSDecision(int(action_ids[row]), row, np.zeros_like(priors), priors, 0)
 
         # Select from all particle worlds before invoking the network.  These
         # worlds are independent hypotheses but share the root tree, so their
         # leaves can safely be scored together.  This is the main way to make
         # particle MCTS feed a worthwhile CUDA/MPS batch without exposing any
         # hidden state or trying to clone the authoritative environment.
-        remaining = [simulations_per_particle] * len(belief_envs)
+        simulations_per_particle, extra = divmod(total_simulations, valid_particles)
+        remaining = [
+            simulations_per_particle + int(index < extra)
+            for index in range(valid_particles)
+        ]
         next_particle = 0
         while any(count > 0 for count in remaining):
             pending: List[PendingLeaf] = []
@@ -667,11 +679,8 @@ class BeliefMCTS:
         if visits.sum() == 0:
             # Safe cold-start fallback: choose from policy only, never source truth.
             row = int(priors.argmax())
-        elif self.config.temperature <= 1e-5:
-            row = int(visits.argmax())
         else:
-            weights = np.power(visits, 1.0 / self.config.temperature)
-            row = int(np.random.choice(len(action_ids), p=weights / weights.sum()))
+            row = sample_action_weights(visits, self.config.temperature, self._move_rng)
         return MCTSDecision(int(action_ids[row]), row, visits, priors, valid_particles)
 
     def _select_leaf(

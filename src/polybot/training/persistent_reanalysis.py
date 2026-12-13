@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
 import os
 from pathlib import Path
 import pickle
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 
 import numpy as np
 
@@ -25,6 +26,30 @@ class ReanalysePosition:
     map_type: str = "lakes"
     visible_action_history: int = 0
     refreshes: int = 0
+    player_tribes: tuple[int, ...] = (3, 2)
+    legal_action_ids: tuple[int, ...] | None = None
+    public_fingerprint: str | None = None
+    opponent_fingerprint: str | None = None
+
+
+def reanalysis_fingerprint(packet: Mapping[str, np.ndarray], row: int) -> str:
+    """Identify a public decision independently of action row order or routing index."""
+    digest = sha256()
+    for key in (
+        "map_tokens", "state", "player_context", "own_techs", "own_tribe", "player_scores",
+        "player_scores_mask", "initial_player_count", "to_play", "map_seed",
+        "visible_action_history", "visible_action_history_mask",
+        "visible_event_features", "visible_event_mask",
+    ):
+        if key in packet:
+            digest.update(key.encode())
+            digest.update(np.asarray(packet[key][row]).tobytes())
+    legal = np.asarray(packet["action_mask"][row], dtype=bool)
+    ids = np.asarray(packet["action_id"][row, legal])
+    order = np.argsort(ids)
+    digest.update(ids[order].tobytes())
+    digest.update(np.asarray(packet["action_features"][row, legal])[order].tobytes())
+    return digest.hexdigest()
 
 
 def _array_bytes(value: object) -> int:
@@ -43,7 +68,7 @@ def reanalyse_position_bytes(position: ReanalysePosition) -> int:
     arrays = sum(_array_bytes(getattr(example, name, None)) for name in fields)
     # Python integers in an action prefix need more than eight bytes.  The
     # constant covers both dataclasses and scalar metadata.
-    return int(arrays + len(position.action_prefix) * 36 + 1024)
+    return int(arrays + (len(position.action_prefix) + len(position.legal_action_ids or ())) * 36 + 1024)
 
 
 def freeze_training_example(example: TrainingExample) -> TrainingExample:
@@ -97,6 +122,9 @@ class PersistentReanalyseBuffer:
             int(position.map_size),
             str(position.map_type),
             int(position.visible_action_history),
+            tuple(position.player_tribes),
+            position.public_fingerprint,
+            position.opponent_fingerprint,
         )
 
     @staticmethod

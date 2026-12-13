@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from hashlib import blake2b
 from typing import Any, Mapping, Sequence
 
 import numpy as np
+import torch
 
 
 RETRY_TEMPERATURES = (0.0, 0.15, 0.30, 0.60, 1.0)
@@ -157,11 +159,25 @@ class BeliefQualityError(RuntimeError):
 
 
 def particle_temperature(base: float, attempt: int, particle: int) -> float:
-    """Use one greedy particle, then independent stochastic completions."""
+    """Use the configured temperature initially and warm only rejected draws."""
+    if not np.isfinite(base) or base < 0:
+        raise ValueError("belief particle temperature must be finite and non-negative")
+    if particle < 0:
+        raise ValueError("particle must be non-negative")
     schedule = RETRY_TEMPERATURES[min(max(0, int(attempt)), len(RETRY_TEMPERATURES) - 1)]
-    if attempt == 0 and particle == 0:
-        return max(0.0, float(base))
-    return max(float(base), schedule, 0.15)
+    return max(float(base), schedule)
+
+
+def random_stream_seed(*seed_parts: int) -> int:
+    """Use stable, independent seed namespaces for search and collection."""
+    key = ",".join(str(int(part)) for part in seed_parts).encode("ascii")
+    return int.from_bytes(blake2b(key, digest_size=8).digest(), "little")
+
+
+def belief_generator(device: torch.device, *seed_parts: int) -> torch.Generator:
+    """Give each belief draw a stream independent of the current batch."""
+    generator_device = device if device.type in ("cpu", "cuda") else torch.device("cpu")
+    return torch.Generator(device=generator_device).manual_seed(random_stream_seed(*seed_parts))
 
 
 def ismcts_rejected_envs(

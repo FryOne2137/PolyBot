@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import isqrt
+from math import isfinite, isqrt
 from typing import List, Sequence, Tuple
 
 import torch
@@ -582,6 +582,8 @@ class PolicyValueBeliefNet(nn.Module):
         action_history_mask: torch.Tensor | None = None,
         perspective_player: int | None = None,
         known_city_count: int | None = None,
+        *,
+        generator: torch.Generator | None = None,
     ) -> List[torch.Tensor]:
         """Sample valid, detached map hypotheses while copying known rows.
 
@@ -607,6 +609,7 @@ class PolicyValueBeliefNet(nn.Module):
             known_city_count=known_city_count,
             action_categorical=action_categorical,
             action_mask=action_mask,
+            generator=generator,
         )
 
     @torch.no_grad()
@@ -621,12 +624,15 @@ class PolicyValueBeliefNet(nn.Module):
         known_city_count: int | None = None,
         action_categorical: torch.Tensor | None = None,
         action_mask: torch.Tensor | None = None,
+        generator: torch.Generator | None = None,
     ) -> List[torch.Tensor]:
         """Sample particles from belief logits computed during root inference."""
         if map_tokens.shape[0] != 1:
             raise ValueError("MCTS particle generation currently expects a batch of one")
         if len(belief_logits) != len(MAP_FEATURE_MAX):
             raise ValueError("particle sampling requires all belief heads")
+        if not isfinite(temperature) or temperature < 0:
+            raise ValueError("belief particle temperature must be finite and non-negative")
         observed = map_tokens[0]
         known = observed[:, 0] == 1
         hidden = ~known
@@ -657,9 +663,12 @@ class PolicyValueBeliefNet(nn.Module):
                 if temperature <= 0.0:
                     return (logits.argmax(dim=-1) - 1).expand(particles, -1)
                 probabilities = torch.softmax(logits / max(temperature, 1e-4), dim=-1)
-                return torch.multinomial(
-                    probabilities, particles, replacement=True
-                ).transpose(0, 1) - 1
+                sampling_device = probabilities.device if generator is None else generator.device
+                samples = torch.multinomial(
+                    probabilities.to(sampling_device), particles,
+                    replacement=True, generator=generator,
+                )
+                return samples.to(logits.device).transpose(0, 1) - 1
             return torch.empty((particles, 0), dtype=observed.dtype, device=observed.device)
 
         for feature_index in SAFE_PARTICLE_FEATURES:
@@ -751,6 +760,7 @@ class PolicyValueBeliefNet(nn.Module):
         known_city_counts: torch.Tensor | None = None,
         action_categorical: torch.Tensor | None = None,
         action_mask: torch.Tensor | None = None,
+        generators: Sequence[torch.Generator] | None = None,
     ) -> torch.Tensor:
         """Create one valid detached belief completion for every batch row.
 
@@ -761,6 +771,8 @@ class PolicyValueBeliefNet(nn.Module):
         """
         if len(belief_logits) != len(MAP_FEATURE_MAX):
             raise ValueError("belief completion requires all belief heads")
+        if not isfinite(temperature) or temperature < 0:
+            raise ValueError("belief particle temperature must be finite and non-negative")
         observed = map_tokens
         if observed.ndim != 3:
             raise ValueError("map_tokens must have shape [batch, tiles, features]")
@@ -773,6 +785,18 @@ class PolicyValueBeliefNet(nn.Module):
         )
         completed = empty_tile.view(1, 1, -1).expand_as(observed).clone()
         batch, tiles, _ = observed.shape
+        draws = None
+        if generators is not None:
+            if len(generators) != batch:
+                raise ValueError("belief sampling requires one generator per batch row")
+            if temperature > 0 and batch:
+                # Generate all draws per row up front so the model still
+                # samples every categorical head in one vectorised operation.
+                draws = torch.stack([
+                    torch.rand((len(MAP_FEATURE_MAX), tiles), generator=generator,
+                               device=generator.device).to(observed.device)
+                    for generator in generators
+                ])
         hidden = ~known
         sampled_features: dict[int, torch.Tensor] = {}
 
@@ -785,6 +809,10 @@ class PolicyValueBeliefNet(nn.Module):
             if temperature <= 0.0:
                 return logits.argmax(dim=-1) - 1
             scaled = logits / max(float(temperature), 1e-4)
+            if draws is not None:
+                cumulative = torch.softmax(scaled, dim=-1, dtype=torch.float32).cumsum(dim=-1)
+                cumulative[..., -1] = 1.0
+                return (cumulative <= draws[:, feature_index, :, None]).sum(dim=-1) - 1
             probabilities = torch.softmax(scaled, dim=-1).reshape(-1, scaled.shape[-1])
             return torch.multinomial(probabilities, 1).reshape(batch, tiles) - 1
 

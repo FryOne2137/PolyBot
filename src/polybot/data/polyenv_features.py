@@ -240,15 +240,18 @@ def native_batch_to_tensors(
             "visible_action_history_mask",
             np.empty((count, 0), dtype=np.uint8),
         ), dtype=bool)
-        summary = np.zeros((count, EVENT_SUMMARY_SIZE), dtype=np.float32)
+        summary = np.asarray(batch.get(
+            "event_features", np.zeros((count, EVENT_SUMMARY_SIZE), dtype=np.float32)
+        ), dtype=np.float32)
+        if summary.shape != (count, EVENT_SUMMARY_SIZE):
+            raise ValueError("native event_features must provide one event summary per row")
     return PacketTensors(
         map_tokens=map_tokens,
         global_features=torch.as_tensor(global_features, dtype=torch.float32).to(
             device=device, non_blocking=non_blocking
         ),
-        # MctsPool intentionally omits journals from its hot path, in which
-        # case ``summary`` is the neutral all-zero representation. VectorGameEnv
-        # supplies its bounded fog-safe event window here.
+        # Older native pools omit the summary. Patched SelfPlayPool provides
+        # the same bounded, observer-safe features as VectorGameEnv.
         event_features=torch.as_tensor(summary).to(
             device=device, non_blocking=non_blocking
         ).float(),
@@ -386,6 +389,43 @@ def visible_events_or_empty(env: Any, since: int = 0) -> Dict[str, Any]:
     if read_events is None:
         return {}
     return read_events(since)
+
+
+_VISIBLE_EVENT_COLUMNS = (
+    "type_id", "actor_player", "actor_tribe", "flags", "source_index", "target_index",
+    "source_unit_type", "target_unit_type", "source_observed_unit_id", "target_observed_unit_id",
+    "tile_action_kind", "building_type", "spawn_type", "unit_upgrade_kind",
+    "damage", "unit_destroyed", "source_unit_destroyed",
+)
+
+
+def bounded_visible_events(env: Any, history: int) -> Dict[str, np.ndarray]:
+    if history == 0:
+        return {}
+    events = visible_events_or_empty(env)
+    if "type_id" not in events:
+        return {}
+    count = len(events["type_id"])
+    return {
+        key: np.asarray(events[key])[-history:].copy()
+        if key in events else np.full(min(history, count), -1, dtype=np.int32)
+        for key in _VISIBLE_EVENT_COLUMNS
+    }
+
+
+def belief_world_events(
+    world: Any, source_events: Dict[str, np.ndarray], source_player: int, history: int,
+) -> Dict[str, np.ndarray]:
+    """Append simulated events to the originating observer's journal only."""
+    events = bounded_visible_events(world, history)
+    if int(world.current_player()) != source_player or not source_events:
+        return events
+    if not events:
+        return source_events
+    return {
+        key: np.concatenate((source_events[key], events[key]))[-history:]
+        for key in _VISIBLE_EVENT_COLUMNS
+    }
 
 
 def _field(actions: Dict[str, Any], name: str, count: int) -> np.ndarray:

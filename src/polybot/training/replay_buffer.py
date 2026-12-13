@@ -118,6 +118,10 @@ class ReplayBuffer:
                 index for index, row in enumerate(rows)
                 if row.engine_action_constraint_priority
             ], dtype=np.int64),
+            "ordinary": np.asarray([
+                index for index, row in enumerate(rows)
+                if not row.critical_priority and not row.reanalysis_priority
+            ], dtype=np.int64),
         }
         self._rows_cache = rows
         self._index_cache = indices
@@ -169,6 +173,8 @@ class ReplayBuffer:
         critical_fraction: float = 0.0,
         reanalysis_fraction: float = 0.0,
         engine_action_constraint_fraction: float = 0.0,
+        *,
+        balance_reservations: bool = False,
     ) -> List[TrainingExample]:
         if len(self._examples) < batch_size:
             raise ValueError("not enough replay examples for this batch")
@@ -204,11 +210,37 @@ class ReplayBuffer:
             available[selected] = False
             chosen.extend(int(index) for index in selected)
 
-        reserve(reanalysis_indices, reanalysis_count)
-        reserve(critical_indices, critical_count)
-        reserve(bridge_indices, bridge_count)
-        reserve(constraint_indices, constraint_count)
-        reserve(priority_indices, priority_count)
+        groups = [
+            (reanalysis_indices, reanalysis_count),
+            (critical_indices, critical_count),
+            (bridge_indices, bridge_count),
+            (constraint_indices, constraint_count),
+            (priority_indices, priority_count),
+        ]
+        if balance_reservations:
+            ordinary = cached_indices["ordinary"]
+            ordinary_floor = min(len(ordinary), max(1, batch_size // 4)) if batch_size > 1 else 0
+            budget = batch_size - ordinary_floor
+            groups = [(indices, min(count, len(indices))) for indices, count in groups]
+            wanted = np.asarray([count for _, count in groups], dtype=np.int64)
+            if wanted.sum() > budget:
+                active = wanted > 0
+                minimum = active.astype(np.int64) if budget >= int(active.sum()) else np.zeros_like(wanted)
+                demand = wanted - minimum
+                shares = demand * ((budget - int(minimum.sum())) / int(demand.sum()))
+                allotted = np.floor(shares).astype(np.int64) + minimum
+                left = budget - int(allotted.sum())
+                order = np.argsort(-(shares - np.floor(shares)), kind="stable")
+                allotted[order[:left]] += 1
+                groups = [(group[0], int(count)) for group, count in zip(groups, allotted)]
+            # Place rarer labels first where a row qualifies for several quotas.
+            for indices, count in sorted(groups, key=lambda group: len(group[0])):
+                reserve(indices, count)
+            already_ordinary = int((~available[ordinary]).sum())
+            reserve(ordinary, ordinary_floor - already_ordinary)
+        else:
+            for indices, count in groups:
+                reserve(indices, count)
         remaining = batch_size - len(chosen)
         if remaining:
             reserve(np.flatnonzero(available), remaining)

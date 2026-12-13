@@ -2309,9 +2309,12 @@ class _RecoveringEvaluationSearch:
     def __init__(self, failures: int):
         self.failures = failures
         self.calls: list[tuple[object, np.ndarray]] = []
+        self.mcts = MCTSConfig(belief_particle_temperature=0.25)
+        self.options: list[dict] = []
 
     def search(self, request, active, **kwargs):
         self.calls.append((request, np.asarray(active).copy()))
+        self.options.append(kwargs)
         if len(self.calls) <= self.failures:
             raise BeliefRecoveryRequired(
                 [0],
@@ -2340,6 +2343,9 @@ def test_evaluation_retries_same_position_without_changing_request_or_active_row
     assert len(search.calls) == 3
     assert all(call_request is request for call_request, _ in search.calls)
     assert all(np.array_equal(call_active, active) for _, call_active in search.calls)
+    assert [options["belief_recovery_cycle"] for options in search.options] == [0, 1, 2]
+    assert all(options["belief_temperature"] == 0.25 for options in search.options)
+    assert all(options["root_temperature"] == 0.0 for options in search.options)
 
 
 def test_underscored_legal_action_diagnostic_is_not_classified_as_other():
@@ -2581,18 +2587,25 @@ def test_checkpoint_belief_warmup_freezes_policy_value_parameters():
     assert all(parameter.requires_grad for parameter in model.parameters())
 
 
-def test_belief_retry_temperature_becomes_stochastic_after_greedy_particle():
+def test_belief_retry_temperature_preserves_the_initial_temperature():
     temperatures = [
         particle_temperature(0.0, attempt, particle)
         for attempt in range(5)
         for particle in range(2)
     ]
 
-    assert temperatures[0] == 0.0
-    assert temperatures[1] >= 0.15
+    assert temperatures[:2] == [0.0, 0.0]
+    assert particle_temperature(0.06, 0, 2) == 0.06
     assert [particle_temperature(0.0, attempt, 0) for attempt in range(5)] == [
         0.0, 0.15, 0.30, 0.60, 1.0,
     ]
+
+
+def test_visit_sampling_handles_low_positive_temperature():
+    from polybot.training.mcts_exploration import sample_action_weights
+
+    weights = np.array([2.0, 3.0])
+    assert sample_action_weights(weights, 0.001, np.random.default_rng(42)) == 1
 
 
 class _DiagnosticPool:

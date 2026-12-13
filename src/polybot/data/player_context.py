@@ -77,10 +77,12 @@ def native_player_context(batch: Mapping[str, Any], map_type: str | None = None)
             result[..., 25] = known
         if "own_tribe" in batch:
             tribes = np.asarray(batch["own_tribe"])
-            if tribes.shape != leading or np.any((tribes < -1) | (tribes > TRIBE_COUNT)):
+            if tribes.shape != leading or np.any((tribes < -1) | (tribes > 16)):
                 raise ValueError("own_tribe has an invalid shape or id")
-            result[..., 26:38] = tribes[..., None] == np.arange(1, 13)
-            result[..., 38] = tribes >= 1
+            result[..., 26:38] = tribes[..., None] == np.arange(1, TRIBE_COUNT + 1)
+            # A hypothesis can contain a tribe outside the checkpoint's
+            # regular-tribe vocabulary. Keep that identity masked.
+            result[..., 38] = (tribes >= 1) & (tribes <= TRIBE_COUNT)
         if "initial_player_count" in batch:
             counts = np.asarray(batch["initial_player_count"])
             if counts.shape != leading or np.any((counts != -1) & ((counts < 2) | (counts > PLAYER_SLOTS))):

@@ -5,11 +5,196 @@ from time import perf_counter
 import numpy as np
 from tqdm.auto import tqdm
 
+from ..data.polyenv_features import bounded_visible_events
 from ..infrastructure.device import select_device
 from ..infrastructure.randomness import seed_everything
 from ..planning.turn_reply import TurnReplySearch, _outcome, _step_world
 from ..training.routed_self_play_pool import evaluate_matches_pool
 from .matches import _new_env
+
+
+class MCTSTurnReply:
+    """Refine close MCTS decisions using the hypotheses already used by the tree."""
+
+    def __init__(self, models, device, training, seeds, config, history):
+        self.training = training
+        self.seeds = seeds
+        self.config = config
+        self.history = history
+        self.search = TurnReplySearch(
+            *models, device, candidates=2, particles=config.particles, visible_action_history=history,
+            max_rollout_actions=config.max_rollout_actions, belief_retries=0, belief_temperature=0.0,
+        )
+        self.sources = {}
+        self.prefixes = [[] for _ in seeds]
+        self.previous_players = np.full(len(seeds), -1, dtype=np.int32)
+        self.turns_seen = np.zeros(len(seeds), dtype=np.int32)
+        self.next_reply_turn = np.ones(len(seeds), dtype=np.int32)
+        self.next_third_turn = np.ones(len(seeds), dtype=np.int32)
+        self.stats = dict.fromkeys((
+            "turn_starts", "close_turns", "scored_turns", "changed_moves", "unavailable_roots",
+            "cooldown_turns", "paired_worlds", "unfinished_branches", "simulated_actions", "inference_rows",
+            "refinement_seconds", "mirror_seconds",
+        ), 0.0)
+        if config.third_turn_max_actions:
+            if len(training.player_tribes) != 2:
+                raise ValueError("turn-reply follow-up value requires two players")
+            self.stats.update(dict.fromkeys((
+                "third_turn_attempts", "third_turn_scored", "third_turn_changed_moves",
+                "third_turn_simulated_actions", "third_turn_inference_rows", "third_turn_unfinished_branches",
+                "third_turn_seconds",
+            ), 0.0))
+
+    def _source(self, row):
+        if row not in self.sources:
+            env = _new_env(int(self.seeds[row]), self.training, visible_action_history=self.history)
+            for action in self.prefixes[row]:
+                valid, done, *_ = env.step_fast(action)
+                if not valid or done:
+                    env = None
+                    break
+            self.sources[row] = env
+            self.prefixes[row].clear()
+        return self.sources[row]
+
+    def advance(self, request, actions, active):
+        """Keep a lazy source mirror by stepping only actions actually played."""
+        self.previous_players[active] = request["to_play"][active]
+        for row in np.flatnonzero(active):
+            action = int(actions[row])
+            if row not in self.sources:
+                self.prefixes[row].append(action)
+            elif self.sources[row] is not None:
+                valid, *_ = self.sources[row].step_fast(action)
+                if not valid:
+                    self.sources[row] = None
+
+    def refine(self, request, root, active, selected, particles):
+        players = np.asarray(request["to_play"])
+        starts = active & (request["agent_id"] == 0) & (players != self.previous_players)
+        self.stats["turn_starts"] += int(starts.sum())
+        self.turns_seen[starts] += 1
+        ready = starts & (self.turns_seen >= self.next_reply_turn)
+        self.stats["cooldown_turns"] += int(starts.sum() - ready.sum())
+        branches, actions, root_players, journals, pending = [], [], [], [], []
+        for row in np.flatnonzero(ready):
+            chosen = int(selected[row])
+            visits = root["visit_count"][row]
+            challengers = np.flatnonzero(root["action_mask"][row] & (visits > 0))
+            challengers = challengers[challengers != chosen]
+            if not len(challengers) or visits[chosen] <= 0:
+                continue
+            other = int(challengers[np.argmax(visits[challengers])])
+            leading_visits, alternate_visits = (int(visits[i]) for i in (chosen, other))
+            gap = abs(leading_visits - alternate_visits) / (leading_visits + alternate_visits)
+            if gap > self.config.visit_gap:
+                continue
+            self.stats["close_turns"] += 1
+            self.next_reply_turn[row] = self.turns_seen[row] + self.config.turn_interval
+            player = int(players[row])
+            source = self._source(row)
+            if (source is None or int(source.current_player()) != player
+                    or not np.array_equal(source.model_request_numpy()["map_tokens"], request["map_tokens"][row])):
+                self.stats["unavailable_roots"] += 1
+                continue
+
+            root_actions = root["action_id"][row, [chosen, other]].tolist()
+            legal = request["action_id"][row, request["action_mask"][row].astype(bool)]
+            journal = bounded_visible_events(source, self.history)
+            first = len(branches) // 2
+            seen = set()
+            for tokens in particles[row]:
+                key = tokens.tobytes()
+                if key in seen:
+                    continue
+                seen.add(key)
+                try:
+                    # Build each branch from identical tokens. A scalar clone
+                    # can discard the detached world's public score anchor.
+                    pair = [source.make_belief_env(tokens, perspective=player) for _ in root_actions]
+                except ValueError:
+                    continue
+                if any(world.is_done() or not np.array_equal(world.legal_action_ids_fast(), legal) for world in pair):
+                    continue
+                branches.extend(pair)
+                actions.extend(root_actions)
+                root_players.extend((player, player))
+                journals.extend((journal, journal))
+                if len(branches) // 2 - first >= self.config.particles:
+                    break
+            end = len(branches) // 2
+            if end > first:
+                pending.append((row, other, slice(first, end)))
+            else:
+                self.stats["unavailable_roots"] += 1
+
+        if not pending:
+            return
+        third_enabled = self.config.third_turn_max_actions > 0
+        reply = self.search.score_paired_replies(
+            branches, actions, root_players, journals, prepare_followup=third_enabled,
+        )
+        self.stats["simulated_actions"] += reply.simulated_actions
+        self.stats["inference_rows"] += reply.inference_rows
+        self.stats["unfinished_branches"] += reply.unfinished_branches
+        scored = []
+        for row, other, span in pending:
+            comparable = np.arange(span.start, span.stop)[np.isfinite(reply.scores[span]).all(axis=1)]
+            self.stats["paired_worlds"] += len(comparable)
+            if not len(comparable):
+                continue
+            self.stats["scored_turns"] += 1
+            paired = reply.scores[comparable]
+            scored.append((row, other, comparable, float(np.mean(paired[:, 1] - paired[:, 0]))))
+
+        followup = self._followup_gains(scored, reply, branches, root_players, journals) if third_enabled else {}
+        for row, other, _, reply_gain in scored:
+            if followup.get(row, reply_gain) > self.config.min_value_gain:
+                selected[row] = other
+                self.stats["changed_moves"] += 1
+
+    def _followup_gains(self, scored, reply, branches, root_players, journals):
+        world_indices, pending = [], []
+        for row, _, comparable, reply_gain in scored:
+            if (self.turns_seen[row] < self.next_third_turn[row]
+                    or abs(reply_gain) > self.config.third_turn_value_gap):
+                continue
+            indices = (2 * comparable[:, None] + np.arange(2)).ravel()
+            if not (reply.next_actions[indices] >= 0).any():
+                continue
+            self.next_third_turn[row] = self.turns_seen[row] + self.config.third_turn_min_interval
+            start = len(world_indices)
+            world_indices.extend(comparable)
+            pending.append((row, slice(start, len(world_indices)), reply_gain))
+
+        if not pending:
+            return {}
+        indices = (2 * np.asarray(world_indices)[:, None] + np.arange(2)).ravel()
+        self.stats["third_turn_attempts"] += len(pending)
+        started = perf_counter()
+        result = self.search.score_followup_turns(
+            [branches[i] for i in indices], [root_players[i] for i in indices], [journals[i] for i in indices],
+            reply.next_actions[indices], reply.scores[world_indices], max_actions=self.config.third_turn_max_actions,
+        )
+        self.stats["third_turn_seconds"] += perf_counter() - started
+        self.stats["third_turn_simulated_actions"] += result.simulated_actions
+        self.stats["third_turn_inference_rows"] += result.inference_rows
+        self.stats["third_turn_unfinished_branches"] += result.unfinished_branches
+        gains = {}
+        for row, span, reply_gain in pending:
+            paired = result.scores[span]
+            # Keep the same set of worlds for the two horizons. If any branch
+            # times out, restore the original two-turn decision for this root.
+            if not np.isfinite(paired).all():
+                continue
+            self.stats["third_turn_scored"] += 1
+            gain = float(np.mean(paired[:, 1] - paired[:, 0]))
+            threshold = self.config.min_value_gain
+            if abs(gain) <= threshold:
+                continue
+            self.stats["third_turn_changed_moves"] += int((gain > threshold) != (reply_gain > threshold))
+            gains[row] = gain
+        return gains
 
 
 def _play_turn_reply_games(search, training, seeds, *, max_envs):

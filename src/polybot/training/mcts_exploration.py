@@ -22,6 +22,22 @@ def self_play_temperature(config: MCTSConfig, move: int) -> float:
     return float(config.late_temperature)
 
 
+def sample_action_weights(
+    weights: np.ndarray,
+    temperature: float,
+    rng: np.random.Generator,
+) -> int:
+    """Sample nonnegative action weights without overflow at low temperature."""
+    best = int(weights.argmax())
+    if temperature <= 1e-5 or weights[best] <= 0:
+        return best
+    scaled = np.power(weights / weights[best], 1.0 / temperature)
+    total = float(scaled.sum())
+    if not np.isfinite(total) or total <= 0:
+        return best
+    return int(rng.choice(len(weights), p=scaled / total))
+
+
 def mix_dirichlet_root_prior(
     prior: np.ndarray,
     rng: np.random.Generator,

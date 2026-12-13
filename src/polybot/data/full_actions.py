@@ -13,7 +13,7 @@ from typing import Any, Mapping
 
 import numpy as np
 
-ACTION_ARRAYS = frozenset(("action_features", "action_mask", "action_id", "policy", "visit_count"))
+ACTION_ARRAYS = frozenset(("action_features", "action_arg_mask", "action_mask", "action_id", "policy", "visit_count"))
 
 
 def require_complete_actions(batch: Mapping[str, np.ndarray], rows: int | None = None) -> None:
@@ -60,6 +60,47 @@ def action_space_capacity(map_size: int) -> int:
 def _allocate(spec):
     return {name: np.empty(tuple(field["shape"]), dtype=np.dtype(field["dtype"]))
             for name, field in spec.items()}
+
+
+def actor_belief_rejections(pool, request, particles, active):
+    """Validate current-observer hypotheses without inspecting another player."""
+    state_ids = np.ascontiguousarray(request["state_id"], dtype=np.uint64)
+    actors = np.asarray(request["to_play"], dtype=np.int32)
+    rejected = np.zeros(particles.shape[:2], dtype=bool)
+    diagnostics = []
+    for particle in range(particles.shape[1]):
+        worlds = np.ascontiguousarray(particles[:, particle], dtype=np.int32)
+        accepted = np.asarray(pool.belief_acceptance_mask(state_ids, worlds), dtype=bool)
+        if accepted.shape != state_ids.shape:
+            raise RuntimeError("PolyEnv actor-belief acceptance did not return one verdict per slot")
+        failed = active & ~accepted
+        rejected[:, particle] = failed
+        if failed.any():
+            for record in pool.belief_acceptance_diagnostics(state_ids, worlds):
+                env = int(record["env_id"])
+                if failed[env] and not bool(record.get("accepted", False)):
+                    diagnostics.append({**record, "player": int(actors[env]), "particle": particle})
+    return rejected, tuple(diagnostics)
+
+
+def overlay_actor_root_features(batch, request):
+    """Keep the live public packet unchanged on an unadvanced search root."""
+    envs = np.asarray(batch["env_id"], dtype=np.int64)
+    action_features = np.asarray(batch["action_features"]).copy()
+    for row, env in enumerate(envs):
+        leaf_legal = np.asarray(batch["action_mask"][row], dtype=bool)
+        public_legal = np.asarray(request["action_mask"][env], dtype=bool)
+        if not np.array_equal(
+            batch["action_id"][row, leaf_legal], request["action_id"][env, public_legal],
+        ):
+            raise RuntimeError("actor belief changed the public root action order")
+        action_features[row, leaf_legal] = request["action_features"][env, public_legal]
+    batch["action_features"] = action_features
+    for field in ("map_tokens", "state", "own_techs", "own_tribe", "initial_player_count",
+                  "player_scores", "player_scores_mask", "visible_action_history",
+                  "visible_action_history_mask", "visible_action_history_length", "event_features"):
+        if field in request and field in batch:
+            batch[field] = np.asarray(request[field])[envs]
 
 
 class ExactActionNative:
@@ -156,9 +197,32 @@ class ExactActionNative:
 
     def step_into_checked(self, action_ids, state_ids, buffers):
         spec = "belief_batch_spec" if hasattr(self.native, "belief_batch_spec") else "batch_spec"
+        if hasattr(self.native, "search_active") and not self.native.search_active:
+            self.step_public_into_checked(action_ids, state_ids, buffers)
+            return
         raw = self._raw(spec)
         self.native.step_into_checked(action_ids, state_ids, raw)
         self._write(buffers, raw)
+
+    def step_public_into_checked(self, action_ids, state_ids, buffers):
+        raw = self._raw("belief_batch_spec")
+        if hasattr(self.native, "step_public_into_checked"):
+            self.native.step_public_into_checked(action_ids, state_ids, raw)
+        else:
+            # The pinned legacy engine requires a submitted forest even for
+            # a public step. This snapshot is never evaluated by a model.
+            if not self.native.search_active:
+                self.native.submit_beliefs(state_ids, self.legacy_step_snapshot(state_ids, buffers))
+            self.native.step_into_checked(action_ids, state_ids, raw)
+        self._write(buffers, raw)
+
+    def legacy_step_snapshot(self, state_ids, request):
+        public = np.asarray(request["map_tokens"], dtype=np.int32)
+        visible = public[..., 0] == 1
+        snapshot = self.native.belief_targets_numpy(state_ids)
+        snapshot[..., 0] = public[..., 0]
+        snapshot[visible] = public[visible]
+        return np.ascontiguousarray(snapshot, dtype=np.int32)
 
     def step_checked(self, action_ids, state_ids):
         result = {}
@@ -244,6 +308,8 @@ class ExactActionNative:
                 for name in ("total_legal_action_count", "action_truncated"):
                     if name in raw:
                         raw[name][unsearched] = public_request[name][unsearched]
+                if "root_player" in raw:
+                    raw["root_player"][unsearched] = public_request["to_play"][unsearched]
                 for name in ("policy", "visit_count", "root_visit_count", "root_value"):
                     raw[name][unsearched] = 0
         self._write(buffers, raw)

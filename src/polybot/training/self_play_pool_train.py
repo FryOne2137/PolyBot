@@ -14,7 +14,9 @@ import numpy as np
 import torch
 from tqdm.auto import tqdm
 
-from ..data.full_actions import exact_self_play_pool, require_complete_actions
+from ..data.full_actions import (
+    actor_belief_rejections, exact_self_play_pool, overlay_actor_root_features, require_complete_actions,
+)
 from ..config import MCTSConfig, ModelConfig, TrainingConfig
 from ..data.polyenv_features import (
     NATIVE_ACTION_CATEGORICAL_COLUMNS,
@@ -24,7 +26,7 @@ from ..data.polyenv_features import (
     stack_examples,
 )
 from ..data.token_schema import EVENT_SUMMARY_SIZE
-from ..data.player_context import flatten_player_context, polyenv_map_type
+from ..data.player_context import polyenv_map_type
 from ..infrastructure.device import select_device
 from ..infrastructure.model_io import save_model
 from ..infrastructure.randomness import seed_everything
@@ -36,16 +38,15 @@ from ..planning.action_pruning import (
     restrict_root_policy_to_candidates,
 )
 from .global_mcts_train import _native_leaf_bias
-from .mcts_exploration import add_dirichlet_noise_to_root_logits, self_play_temperature
+from .mcts_exploration import add_dirichlet_noise_to_root_logits, sample_action_weights, self_play_temperature
 from .belief_recovery import (
     BeliefQualityError,
+    belief_generator,
     capped_update_target,
     effective_replay_epochs,
-    ismcts_action_difference_rejections,
-    ismcts_rejected_envs,
     particle_temperature,
+    random_stream_seed,
     recovery_rate_exceeded,
-    replace_rejected_particles,
     replacement_seeds,
 )
 from .optimisation import train_batch
@@ -108,6 +109,9 @@ def _root_examples(
     policies = np.asarray(root["policy"], dtype=np.float32)
     histories = np.asarray(request.get("visible_action_history", np.empty((maps.shape[0], 0, 12), dtype=np.int32)))
     history_masks = np.asarray(request.get("visible_action_history_mask", np.empty((maps.shape[0], 0), dtype=bool)), dtype=bool)
+    events = np.asarray(request.get(
+        "event_features", np.zeros((maps.shape[0], EVENT_SUMMARY_SIZE), dtype=np.float32),
+    ), dtype=np.float32)
     examples: List[TrainingExample] = []
     globals_ = native_global_features(request, training.map_size, training.map_type)
     for index in range(maps.shape[0]):
@@ -153,7 +157,7 @@ def _root_examples(
         examples.append(TrainingExample(
             map_tokens=maps[index].copy(),
             global_features=globals_[index].copy(),
-            event_features=np.zeros(EVENT_SUMMARY_SIZE, dtype=np.float32),
+            event_features=events[index].copy(),
             # Index columns after slicing actions. NumPy advanced indexing in
             # one expression moves the feature axis to the front, producing
             # [fields, actions] and corrupting variable-length replay rows.
@@ -192,7 +196,7 @@ def _root_examples(
 
 def _sample_root_rows(
     root: Dict[str, np.ndarray],
-    rng: np.random.Generator,
+    rng: np.random.Generator | Sequence[np.random.Generator],
     temperature: float | np.ndarray,
     request: Dict[str, np.ndarray] | None = None,
     exploration_rate: float = 0.0,
@@ -201,6 +205,7 @@ def _sample_root_rows(
     mask = np.asarray(root["action_mask"], dtype=bool)
     rows = np.empty(policies.shape[0], dtype=np.int64)
     for index in range(policies.shape[0]):
+        row_rng = rng if isinstance(rng, np.random.Generator) else rng[index]
         count = int(mask[index].sum())
         if count <= 0:
             raise RuntimeError("SelfPlayPool root has no legal action")
@@ -215,17 +220,8 @@ def _sample_root_rows(
             if np.asarray(temperature).ndim
             else float(temperature)
         )
-        if row_temperature <= 1e-5:
-            row = int(weights.argmax())
-        else:
-            sampled = np.power(weights, 1.0 / row_temperature)
-            sampled_total = float(sampled.sum())
-            row = (
-                int(weights.argmax())
-                if not np.isfinite(sampled_total) or sampled_total <= 0.0
-                else int(rng.choice(count, p=sampled / sampled_total))
-            )
-        if request is not None and exploration_rate > 0.0 and rng.random() < exploration_rate:
+        row = sample_action_weights(weights, row_temperature, row_rng)
+        if request is not None and exploration_rate > 0.0 and row_rng.random() < exploration_rate:
             actions = np.asarray(request["action_features"], dtype=np.int64)[index, :count]
             bias = (
                 ((actions[:, 0] == 8) & (actions[:, 8] == 14)).astype(np.float64) * 4.0
@@ -235,7 +231,7 @@ def _sample_root_rows(
                 - (actions[:, 0] == 3).astype(np.float64) * 0.75
             )
             explore = np.exp(np.clip(bias - bias.max(), -20.0, 0.0))
-            row = int(rng.choice(count, p=explore / explore.sum()))
+            row = int(row_rng.choice(count, p=explore / explore.sum()))
         rows[index] = row
     return rows
 
@@ -267,75 +263,6 @@ def _scheduled_updates(completed_step: int, steps: int, updates: int) -> int:
     if steps <= 0 or updates <= 0:
         return 0
     return min(updates, (completed_step * updates) // steps)
-
-
-@torch.inference_mode()
-def _all_player_particles(
-    request: Dict[str, np.ndarray],
-    model: PolicyValueBeliefNet,
-    device: torch.device,
-    training: TrainingConfig,
-    temperature: float,
-) -> np.ndarray:
-    """Sample one fog-safe hypothesis for every player of every live game."""
-    maps = np.asarray(request["map_tokens"], dtype=np.int32)
-    states = np.asarray(request["state"], dtype=np.int32)
-    perspectives = np.asarray(request["belief_player"], dtype=np.int64)
-    history = np.asarray(request["visible_action_history"], dtype=np.int32)
-    history_mask = np.asarray(request["visible_action_history_mask"], dtype=bool)
-    envs, players, tiles, fields = maps.shape
-    flat_maps = maps.reshape(envs * players, tiles, fields)
-    flat_states = states.reshape(envs * players, states.shape[-1])
-    flat_history = history.reshape(envs * players, history.shape[-2], history.shape[-1])
-    flat_history_mask = history_mask.reshape(envs * players, history_mask.shape[-1])
-    # Per-player packets intentionally contain no action list. A masked dummy
-    # action means the belief receives only that player's map/history here;
-    # the actual actor's completion is overwritten below with its legal-action
-    # conditioned inference from the ordinary current-player packet.
-    count = flat_maps.shape[0]
-    categorical = torch.full((count, 1, 12), -1, dtype=torch.long, device=device)
-    continuous = torch.zeros((count, 1, 4), dtype=torch.float32, device=device)
-    action_mask = torch.zeros((count, 1), dtype=torch.bool, device=device)
-    output = model(
-        torch.as_tensor(flat_maps, dtype=torch.long, device=device),
-        torch.as_tensor(native_global_features(flatten_player_context(request), training.map_size, training.map_type), dtype=torch.float32, device=device),
-        categorical, continuous, action_mask,
-        action_history=torch.as_tensor(flat_history, dtype=torch.float32, device=device),
-        action_history_mask=torch.as_tensor(flat_history_mask, dtype=torch.bool, device=device),
-    )
-    completed = model.sample_completed_map_batch_from_belief_logits(
-        torch.as_tensor(flat_maps, dtype=torch.long, device=device), output.belief_logits,
-        temperature=temperature,
-        perspective_players=torch.as_tensor(perspectives.reshape(-1), dtype=torch.long, device=device),
-        known_city_counts=torch.as_tensor(flat_states[:, 6], dtype=torch.long, device=device),
-    )
-    return completed.numpy().astype(np.int32, copy=False).reshape(envs, players, tiles, fields)
-
-
-@torch.inference_mode()
-def _conservative_all_player_particles(
-    request: Dict[str, np.ndarray],
-    model: PolicyValueBeliefNet,
-    device: torch.device,
-) -> np.ndarray:
-    """Return an action-neutral, syntactically valid fallback hypothesis.
-
-    This path never reads a full map.  It is used only after a learned particle
-    failed the engine's public legal-action consistency check, allowing a new
-    model to keep collecting supervised belief data instead of resetting an
-    entire vector batch indefinitely.
-    """
-    maps = np.asarray(request["map_tokens"], dtype=np.int32)
-    states = np.asarray(request["state"], dtype=np.int32)
-    perspectives = np.asarray(request["belief_player"], dtype=np.int64)
-    envs, players, tiles, fields = maps.shape
-    flat_maps = maps.reshape(envs * players, tiles, fields)
-    completed = model.conservative_completed_map_batch(
-        torch.as_tensor(flat_maps, dtype=torch.long, device=device), player_count=players,
-        perspective_players=torch.as_tensor(perspectives.reshape(-1), dtype=torch.long, device=device),
-        known_city_counts=torch.as_tensor(states.reshape(envs * players, states.shape[-1])[:, 6], dtype=torch.long, device=device),
-    )
-    return completed.numpy().astype(np.int32, copy=False).reshape(envs, players, tiles, fields)
 
 
 def _belief_rejection_kind(
@@ -426,9 +353,8 @@ def _engine_action_constraint_targets(
 
 
 def _log_belief_reset_diagnostics(
-    pool: object,
-    state_ids: np.ndarray,
-    completed_maps: np.ndarray,
+    diagnostics: Sequence[Mapping[str, Any]],
+    rejected_count: int,
     fallback_error: ValueError,
     reset_reasons: Dict[str, int],
 ) -> None:
@@ -444,38 +370,6 @@ def _log_belief_reset_diagnostics(
         # progress bar can overwrite it before the user sees the reset cause.
         print(message, flush=True)
 
-    if not hasattr(pool, "belief_acceptance_diagnostics"):
-        reason = _belief_rejection_kind(fallback_error)
-        reset_reasons[reason] = reset_reasons.get(reason, 0) + int(state_ids.size)
-        emit(
-            "belief reset: engine lacks belief_acceptance_diagnostics; "
-            f"reason={reason}, error={fallback_error}"
-        )
-        return
-    if completed_maps.ndim == 5 and not hasattr(pool, "ismcts_belief_diagnostics"):
-        reason = "full_ismcts_diagnostics_unavailable"
-        reset_reasons[reason] = reset_reasons.get(reason, 0) + int(state_ids.size)
-        emit(
-            "belief reset: installed PolyEnv lacks ismcts_belief_diagnostics; "
-            f"submit_error={fallback_error}"
-        )
-        return
-    try:
-        if completed_maps.ndim == 5 and hasattr(pool, "ismcts_belief_diagnostics"):
-            diagnostics = pool.ismcts_belief_diagnostics(
-                np.ascontiguousarray(state_ids, dtype=np.uint64),
-                np.ascontiguousarray(completed_maps, dtype=np.int32),
-            )
-        else:
-            diagnostics = pool.belief_acceptance_diagnostics(
-                np.ascontiguousarray(state_ids, dtype=np.uint64),
-                np.ascontiguousarray(completed_maps, dtype=np.int32),
-            )
-    except Exception as error:  # diagnostics must never hide the original reset cause
-        reason = "diagnostic_error"
-        reset_reasons[reason] = reset_reasons.get(reason, 0) + int(state_ids.size)
-        emit(f"belief reset: diagnostic failed ({error}); submit error={fallback_error}")
-        return
     rejected_rows = 0
     for row in diagnostics:
         if bool(row.get("accepted", False)):
@@ -515,12 +409,8 @@ def _log_belief_reset_diagnostics(
             )
         emit("belief reset: " + details)
     if rejected_rows == 0:
-        # This should be unreachable: the full diagnostic mirrors the same
-        # [env, player, particle] validation as submit_beliefs. Keep the raw
-        # engine error visible instead of making an unsupported claim about a
-        # non-active particle.
-        reason = "full_diagnostic_empty"
-        reset_reasons[reason] = reset_reasons.get(reason, 0) + int(state_ids.size)
+        reason = "actor_belief_diagnostic_empty"
+        reset_reasons[reason] = reset_reasons.get(reason, 0) + rejected_count
         emit(
             "belief reset: full ISMCTS diagnostic returned no rejected particle; "
             f"submit_error={fallback_error}"
@@ -583,8 +473,8 @@ def train_self_play_pool(
     except ImportError as error:
         raise RuntimeError("Update PolyEnv to a version exposing SelfPlayPool.") from error
     required_pool_api = (
-        "all_player_belief_batch_spec",
-        "all_player_belief_requests_into",
+        "belief_acceptance_mask",
+        "belief_acceptance_diagnostics",
         "belief_targets_numpy",
         "reset_slots",
         "reset_slots_into",
@@ -645,27 +535,12 @@ def train_self_play_pool(
     collect_engine_action_constraints = (
         training.engine_action_constraint_weight > 0.0
     )
-    if collect_engine_action_constraints and not callable(
-        getattr(pool, "ismcts_belief_action_differences", None)
-    ):
-        raise RuntimeError(
-            "Installed PolyEnv is missing SelfPlayPool."
-            "ismcts_belief_action_differences required by "
-            "--engine-action-constraint-weight"
-        )
     request, request_owners = _allocate_native_buffers(pool, "belief_batch_spec", device)
     root, root_owners = _allocate_native_buffers(pool, "root_policy_spec", device)
-    all_players_buffer, all_player_owners = _allocate_native_buffers(
-        pool, "all_player_belief_batch_spec", device
-    )
-    # There is exactly one live MCTS tree per environment. Players and belief
-    # particles live *inside* that tree; they do not multiply the number of
-    # simultaneously selectable leaves. Allocating for them did nothing but
-    # pin up to 4x too much host RAM for the [leaf, action, feature] buffers.
-    leaf_capacity = num_envs * max_pending_leaves
-    leaves, leaf_owners = _allocate_native_buffers(pool, "leaf_batch_spec", device, leaf_capacity)
-    # Keep pinned tensor owners alive while C++ writes into their NumPy views.
-    _ = (request_owners, root_owners, all_player_owners, leaf_owners)
+    leaf_buffers: dict[int, tuple] = {}
+    actor_submit = getattr(pool, "submit_actor_beliefs", None)
+    all_rows = np.arange(num_envs, dtype=np.int32)
+    all_active = np.ones(num_envs, dtype=bool)
     pool.reset_into(request, seed=training.seed)
     replay = ReplayBuffer(training.replay_capacity)
     rng = np.random.default_rng(training.seed ^ 0x51F0A7)
@@ -898,260 +773,128 @@ def train_self_play_pool(
             actors = np.asarray(request["to_play"], dtype=np.int64)
             particle_count = max(1, int(mcts.particles))
 
-            # Full ISMCTS: every player supplies its own fog observation and
-            # particle. The active actor is additionally conditioned on its
-            # actual legal-action list, which is where blocked paths reveal
-            # public information about hidden occupancy.
-            pool.all_player_belief_requests_into(all_players_buffer)
-            all_players = all_players_buffer
+            # Propose worlds from the acting player's observation and legal
+            # actions only. The native actor interface submits a single world
+            # per root; use the configured particles as an acceptance pool.
+            map_seeds = np.asarray(request["map_seed"], dtype=np.int64)
+            city_counts = np.asarray(request["state"], dtype=np.int32)[:, 6]
 
             def learned_rows(rows: np.ndarray, attempt: int) -> np.ndarray:
-                rows = np.asarray(rows, dtype=np.int32)
-                local_all_players = {
-                    name: np.asarray(value)[rows] for name, value in all_players.items()
-                }
-                local_particles = np.stack([
-                    _all_player_particles(
-                        local_all_players,
-                        model,
-                        device,
-                        training,
-                        particle_temperature(
-                            mcts.belief_particle_temperature, attempt, particle
-                        ),
-                    )
-                    for particle in range(particle_count)
-                ], axis=2)
                 torch_rows = torch.as_tensor(rows, dtype=torch.long, device=device)
                 local_maps = root_tensors.map_tokens.index_select(0, torch_rows)
                 local_logits = tuple(
                     logits.index_select(0, torch_rows) for logits in root_output.belief_logits
                 )
-                local_actors = actors[rows]
-                local_city_counts = np.asarray(request["state"], dtype=np.int32)[rows, 6]
-                for particle in range(particle_count):
-                    actor_completed = model.sample_completed_map_batch_from_belief_logits(
+                common = {
+                    "perspective_players": torch.as_tensor(actors[rows], dtype=torch.long, device=device),
+                    "known_city_counts": torch.as_tensor(city_counts[rows], dtype=torch.long, device=device),
+                    "action_categorical": root_tensors.action_categorical.index_select(0, torch_rows),
+                    "action_mask": root_tensors.action_mask.index_select(0, torch_rows),
+                }
+                return np.stack([
+                    model.sample_completed_map_batch_from_belief_logits(
                         local_maps,
                         local_logits,
-                        temperature=particle_temperature(
-                            mcts.belief_particle_temperature, attempt, particle
-                        ),
-                        perspective_players=torch.as_tensor(
-                            local_actors, dtype=torch.long, device=device
-                        ),
-                        known_city_counts=torch.as_tensor(
-                            local_city_counts, dtype=torch.long, device=device
-                        ),
-                        action_categorical=root_tensors.action_categorical.index_select(
-                            0, torch_rows
-                        ),
-                        action_mask=root_tensors.action_mask.index_select(0, torch_rows),
+                        temperature=particle_temperature(mcts.belief_particle_temperature, attempt, particle),
+                        generators=[
+                            belief_generator(
+                                device, training.seed, map_seeds[row], episode_moves[row], actors[row],
+                                attempt, particle,
+                            )
+                            for row in rows
+                        ],
+                        **common,
                     ).numpy().astype(np.int32, copy=False)
-                    local_particles[np.arange(rows.size), local_actors, particle] = actor_completed
-                return local_particles
+                    for particle in range(particle_count)
+                ], axis=1)
 
-            all_rows = np.arange(num_envs, dtype=np.int32)
-            particles = np.ascontiguousarray(learned_rows(all_rows, 0))
+            particles = learned_rows(all_rows, 0)
+            rejected, initial_diagnostics = actor_belief_rejections(pool, request, particles, all_active)
             engine_action_constraint_tiles = None
             engine_action_constraint_scores = None
             if collect_engine_action_constraints:
                 (
-                    _,
-                    _,
-                    _,
-                    initial_action_differences,
-                ) = ismcts_action_difference_rejections(pool, state_ids, particles)
-                (
                     engine_action_constraint_tiles,
                     engine_action_constraint_scores,
                     constraint_step_metrics,
-                ) = _engine_action_constraint_targets(
-                    initial_action_differences, request, actors
-                )
+                ) = _engine_action_constraint_targets(initial_diagnostics, request, actors)
                 engine_constraint_metrics["queries"] += 1.0
-                for key in (
-                    "particles", "missing_actions", "extra_actions", "tiles", "score"
-                ):
-                    engine_constraint_metrics[key] += float(
-                        constraint_step_metrics[key]
-                    )
-            submitted = False
-            rejected_rows = all_rows
-            retry_pending_envs = 0
-            rejection_diagnostics: tuple[Dict[str, Any], ...] = ()
-            has_acceptance_mask = callable(
-                getattr(pool, "ismcts_belief_acceptance_mask", None)
-            )
-            for attempt in range(belief_retries + 1):
-                if has_acceptance_mask:
-                    rejected_rows, rejected_mask, rejected_particles, rejection_diagnostics = ismcts_rejected_envs(
-                        pool, state_ids, particles, submit_failed=False
-                    )
-                    if rejected_rows.size:
-                        retry_pending_envs = int(rejected_rows.size)
-                        belief_rejections["acceptance_mask"] = (
-                            belief_rejections.get("acceptance_mask", 0)
-                            + int(rejected_rows.size)
-                        )
-                        belief_rejected_envs += int(rejected_rows.size)
-                        belief_rejected_particles += int(rejected_particles)
-                        if attempt < belief_retries:
-                            fresh = learned_rows(rejected_rows, attempt + 1)
-                            replace_rejected_particles(
-                                particles, rejected_rows, rejected_mask, fresh
-                            )
-                            belief_retries_used += int(rejected_rows.size)
-                            belief_resampled_envs += int(rejected_rows.size)
-                            continue
-                        break
-                try:
-                    pool.submit_beliefs(state_ids, particles)
-                    submitted = True
-                    if attempt:
-                        belief_retry_successes += retry_pending_envs
+                for key in ("particles", "missing_actions", "extra_actions", "tiles", "score"):
+                    engine_constraint_metrics[key] += float(constraint_step_metrics[key])
+
+            belief_rejected_particles += int(rejected.sum())
+            missing = rejected.all(axis=1)
+            belief_rejected_envs += int(missing.sum())
+            for attempt in range(1, belief_retries + 1):
+                if not missing.any():
                     break
-                except ValueError as error:
-                    rejected_rows, rejected_mask, rejected_particles, rejection_diagnostics = ismcts_rejected_envs(
-                        pool, state_ids, particles
-                    )
-                    retry_pending_envs = int(rejected_rows.size)
-                    kind = _belief_rejection_kind(error, rejection_diagnostics)
-                    belief_rejections[kind] = (
-                        belief_rejections.get(kind, 0) + int(rejected_rows.size)
-                    )
-                    belief_rejected_envs += int(rejected_rows.size)
-                    belief_rejected_particles += int(rejected_particles)
-                    if attempt == belief_retries:
-                        break
-                    fresh = learned_rows(rejected_rows, attempt + 1)
-                    replace_rejected_particles(
-                        particles, rejected_rows, rejected_mask, fresh
-                    )
-                    belief_retries_used += int(rejected_rows.size)
-                    belief_resampled_envs += int(rejected_rows.size)
-            if not submitted:
-                # Bootstrap safely rather than throw away the whole batch. The
-                # fallback is a low-information *hypothesis*, not a copy of
-                # the engine's hidden map. It also gives the belief head more
-                # labelled positions until learned structured particles begin
-                # satisfying the action-equivalence test on their own.
-                fallback_target_rows = rejected_rows.copy()
-                fallback_target_count = int(fallback_target_rows.size)
-                belief_conservative_attempts += fallback_target_count
-                fallback_request = {
-                    name: np.asarray(value)[fallback_target_rows]
-                    for name, value in all_players.items()
-                }
-                fallback = _conservative_all_player_particles(
-                    fallback_request, model, device
-                )
-                torch_rows = torch.as_tensor(
-                    fallback_target_rows, dtype=torch.long, device=device
-                )
-                actor_fallback = model.conservative_completed_map_batch(
+                rows = np.flatnonzero(missing)
+                particles[rows] = learned_rows(rows, attempt)
+                next_rejected, _ = actor_belief_rejections(pool, request, particles, missing)
+                rejected[rows] = next_rejected[rows]
+                belief_rejected_particles += int(next_rejected[rows].sum())
+                belief_retries_used += len(rows)
+                belief_resampled_envs += len(rows)
+                next_missing = rejected.all(axis=1)
+                belief_retry_successes += int((missing & ~next_missing).sum())
+                missing = next_missing
+                belief_rejected_envs += int(missing.sum())
+
+            chosen = particles[all_rows, (~rejected).argmax(axis=1)].copy()
+            if missing.any():
+                rows = np.flatnonzero(missing)
+                belief_conservative_attempts += len(rows)
+                torch_rows = torch.as_tensor(rows, dtype=torch.long, device=device)
+                chosen[rows] = model.conservative_completed_map_batch(
                     root_tensors.map_tokens.index_select(0, torch_rows),
-                    player_count=2,
-                    perspective_players=torch.as_tensor(
-                        actors[fallback_target_rows], dtype=torch.long, device=device
-                    ),
-                    known_city_counts=torch.as_tensor(
-                        np.asarray(request["state"], dtype=np.int32)[fallback_target_rows, 6],
-                        dtype=torch.long,
-                        device=device,
-                    ),
-                    action_categorical=root_tensors.action_categorical.index_select(
-                        0, torch_rows
-                    ),
+                    player_count=pool.num_players,
+                    perspective_players=torch.as_tensor(actors[rows], dtype=torch.long, device=device),
+                    known_city_counts=torch.as_tensor(city_counts[rows], dtype=torch.long, device=device),
+                    action_categorical=root_tensors.action_categorical.index_select(0, torch_rows),
                     action_mask=root_tensors.action_mask.index_select(0, torch_rows),
                     suppress_unlisted_bridges=True,
                 ).numpy().astype(np.int32, copy=False)
-                fallback[np.arange(fallback_target_count), actors[fallback_target_rows]] = actor_fallback
-                fallback_particles = np.repeat(
-                    fallback[:, :, None], particle_count, axis=2
+                fallback_rejected, diagnostics = actor_belief_rejections(
+                    pool, request, chosen[:, None], missing,
                 )
-                replace_rejected_particles(
-                    particles, fallback_target_rows, rejected_mask, fallback_particles
-                )
-                fallback_error: ValueError | None = None
-                fallback_preflight_rejected = False
-                if has_acceptance_mask:
-                    rejected_rows, rejected_mask, rejected_particles, rejection_diagnostics = ismcts_rejected_envs(
-                        pool, state_ids, particles, submit_failed=False
-                    )
-                    if rejected_rows.size:
-                        fallback_preflight_rejected = True
-                        fallback_error = ValueError(
-                            "ismcts_belief_acceptance_mask rejected conservative particles"
-                        )
-                        belief_rejections["acceptance_mask"] = (
-                            belief_rejections.get("acceptance_mask", 0)
-                            + int(rejected_rows.size)
-                        )
-                        belief_rejected_envs += int(rejected_rows.size)
-                        belief_rejected_particles += int(rejected_particles)
-                if fallback_error is None:
-                    try:
-                        pool.submit_beliefs(state_ids, np.ascontiguousarray(particles))
-                        submitted = True
-                        belief_fallback_rows += fallback_target_count
-                    except ValueError as error:
-                        fallback_error = error
-                if fallback_error is not None:
-                    error = fallback_error
-                    if not fallback_preflight_rejected:
-                        rejected_rows, rejected_mask, rejected_particles, rejection_diagnostics = ismcts_rejected_envs(
-                            pool, state_ids, particles
-                        )
-                        kind = _belief_rejection_kind(error, rejection_diagnostics)
-                        belief_rejections[kind] = (
-                            belief_rejections.get(kind, 0) + int(rejected_rows.size)
-                        )
-                        belief_rejected_envs += int(rejected_rows.size)
-                        belief_rejected_particles += int(rejected_particles)
+                belief_fallback_rows += int((missing & ~fallback_rejected[:, 0]).sum())
+                missing = fallback_rejected[:, 0]
+                belief_rejected_envs += int(missing.sum())
+                belief_rejected_particles += int(missing.sum())
+                if missing.any():
+                    error = ValueError("no action-equivalent actor belief was available")
+                    kind = _belief_rejection_kind(error, diagnostics)
+                    belief_rejections[kind] = belief_rejections.get(kind, 0) + int(missing.sum())
                     _log_belief_reset_diagnostics(
-                        pool,
-                        state_ids,
-                        particles,
-                        error,
-                        belief_reset_reasons,
+                        diagnostics, int(missing.sum()), error, belief_reset_reasons,
                     )
-                    prefix_count = 0
+                    rejected_rows = np.flatnonzero(missing).astype(np.int32)
+                    discarded_prefixes = 0
                     for index in rejected_rows:
-                        finished_examples = _finish_trajectory(
-                            trajectories[int(index)], training, None
-                        )
+                        finished_examples = _finish_trajectory(trajectories[index], training, None)
                         replay.extend(finished_examples)
                         completed_targets += len(finished_examples)
-                        prefix_count += int(bool(trajectories[int(index)]))
-                        trajectories[int(index)].clear()
-                        pending[int(index)] = None
-                    discarded_episodes += prefix_count
-                    belief_discarded_prefixes += prefix_count
-                    belief_slot_resets += int(rejected_rows.size)
-                    belief_reset_rows += int(rejected_rows.size)
+                        discarded_prefixes += int(bool(trajectories[index]))
+                        trajectories[index].clear()
+                        pending[index] = None
+                    discarded_episodes += discarded_prefixes
+                    belief_discarded_prefixes += discarded_prefixes
+                    belief_slot_resets += len(rejected_rows)
+                    belief_reset_rows += len(rejected_rows)
                     new_seeds = replacement_seeds(
-                        training.seed,
-                        recovery_seed_cursor,
-                        int(rejected_rows.size),
+                        training.seed, recovery_seed_cursor, len(rejected_rows),
                         excluded=reserved_seed_set | recovery_seed_history,
                     )
-                    recovery_seed_cursor += int(rejected_rows.size)
+                    recovery_seed_cursor += len(rejected_rows)
                     recovery_seed_history.update(int(seed) for seed in new_seeds)
-                    agent_ids = np.zeros((rejected_rows.size, 2), dtype=np.int32)
                     pool.reset_slots_into(
-                        rejected_rows,
-                        new_seeds,
-                        agent_ids,
-                        request,
+                        rejected_rows, new_seeds,
+                        np.zeros((len(rejected_rows), 2), dtype=np.int32), request,
                     )
                     episode_moves[rejected_rows] = 0
-                    del root_output, root_tensors
-                    if recovery_rate_exceeded(
-                        belief_slot_resets, belief_root_decisions
-                    ):
+                    if recovery_rate_exceeded(belief_slot_resets, belief_root_decisions):
                         raise BeliefQualityError(
-                            "SelfPlayPool belief slot reset rate exceeded 1%; "
-                            "stopping before the candidate can overfit corrupted collection",
+                            "SelfPlayPool actor belief slot reset rate exceeded 1%",
                             {
                                 "belief_slot_resets": belief_slot_resets,
                                 "belief_root_decisions": belief_root_decisions,
@@ -1160,9 +903,14 @@ def train_self_play_pool(
                                 "replay_examples": len(replay),
                                 "optimisation_updates": optimisation_updates,
                             },
-                        ) from error
+                        )
                     retrying_step = True
                     continue
+
+            if callable(actor_submit):
+                actor_submit(state_ids, np.ascontiguousarray(chosen), np.ones(num_envs, dtype=np.uint8))
+            else:
+                pool.submit_beliefs(state_ids, np.ascontiguousarray(chosen))
 
             # One select call returns up to B * pending leaves. The native
             # virtual-loss scheduler reserves distinct paths in that batch.
@@ -1174,11 +922,30 @@ def train_self_play_pool(
             # the learned policy/value instead of permanently cloning a prior.
             root_candidate_action_ids: dict[int, np.ndarray] = {}
             for wave in range(waves):
+                per_root = 1 if wave == 0 else min(
+                    max_pending_leaves, mcts.simulations - 1 - (wave - 1) * max_pending_leaves,
+                )
+                leaf_capacity = num_envs * per_root
+                if leaf_capacity not in leaf_buffers:
+                    leaf_buffers[leaf_capacity] = _allocate_native_buffers(
+                        pool, "leaf_batch_spec", device, leaf_capacity,
+                    )
+                leaves, _ = leaf_buffers[leaf_capacity]
                 leaf_count = int(pool.select_leaves_into(leaves, max_leaves=leaf_capacity))
                 leaf_counts.append(leaf_count)
                 if leaf_count == 0:
                     break
                 leaf_batch = {name: value[:leaf_count] for name, value in leaves.items()}
+                env_ids = np.asarray(leaf_batch["env_id"], dtype=np.int32)
+                if wave == 0:
+                    overlay_actor_root_features(leaf_batch, request)
+                elif not callable(actor_submit):
+                    opponent = np.asarray(leaf_batch["to_play"]) != actors[env_ids]
+                    for field in ("visible_action_history", "visible_action_history_mask",
+                                  "visible_action_history_length"):
+                        if field in leaf_batch:
+                            leaf_batch[field] = leaf_batch[field].copy()
+                            leaf_batch[field][opponent] = 0
                 leaf_tensors = native_batch_to_tensors(leaf_batch, device, training.map_size, training.map_type)
                 with torch.inference_mode():
                     leaf_output = model(
@@ -1212,7 +979,6 @@ def train_self_play_pool(
                     )
                     add_action_pruning(pruning)
                     if wave == 0 and mcts.search_top_actions > 0:
-                        env_ids = np.asarray(leaf_batch["env_id"], dtype=np.int32)
                         action_ids = np.asarray(leaf_batch["action_id"], dtype=np.int32)
                         selected_cpu = selected.detach().cpu().numpy()
                         for local, env in enumerate(env_ids):
@@ -1223,13 +989,16 @@ def train_self_play_pool(
                 if wave == 0:
                     # This is the first expansion of each root; adding noise
                     # here changes the search tree itself, never evaluation.
-                    add_dirichlet_noise_to_root_logits(
-                        native_logits,
-                        leaf_tensors.action_mask.cpu().numpy(),
-                        rng,
-                        epsilon=mcts.root_dirichlet_epsilon,
-                        concentration=mcts.root_dirichlet_concentration,
-                    )
+                    selected_mask = selected.cpu().numpy()
+                    for row, env in enumerate(env_ids):
+                        noise_rng = np.random.default_rng(random_stream_seed(
+                            training.seed, map_seeds[env], episode_moves[env], actors[env], 1,
+                        ))
+                        add_dirichlet_noise_to_root_logits(
+                            native_logits[row:row + 1], selected_mask[row:row + 1], noise_rng,
+                            epsilon=mcts.root_dirichlet_epsilon,
+                            concentration=mcts.root_dirichlet_concentration,
+                        )
                 pool.expand_and_backup(
                     np.asarray(leaf_batch["leaf_id"], dtype=np.uint64),
                     native_logits,
@@ -1308,15 +1077,21 @@ def train_self_play_pool(
             )
             for index, example in enumerate(examples):
                 example.bootstrap_value = float(root_values[index])
+                example.policy_loss_weight = float(np.asarray(root["visit_count"][index]).sum() > 0)
             action_rows = _sample_root_rows(
                 root,
-                rng,
+                [
+                    np.random.default_rng(random_stream_seed(
+                        training.seed, map_seeds[env], episode_moves[env], actors[env], 2,
+                    ))
+                    for env in range(num_envs)
+                ],
                 np.asarray(
                     [self_play_temperature(mcts, int(move)) for move in episode_moves],
                     dtype=np.float64,
                 ),
                 request=request,
-                exploration_rate=training.exploration_rate * curriculum_scale,
+                exploration_rate=mcts.post_search_exploration_rate * curriculum_scale,
             )
             action_features = np.asarray(request["action_features"], dtype=np.int64)
             chosen = action_features[np.arange(num_envs), action_rows]
@@ -1390,6 +1165,8 @@ def train_self_play_pool(
         "self_play_pool_threads": float(pool.num_threads),
         "self_play_pool_pending_leaves": float(max_pending_leaves),
         "self_play_pool_visible_action_history": float(visible_action_history),
+        "self_play_pool_search_particles": 1.0,
+        "self_play_pool_proposal_particles": float(mcts.particles),
         "self_play_pool_terminals": float(terminal_episodes),
         "self_play_pool_truncated_episodes": float(truncated_episodes),
         "self_play_pool_discarded_episodes": float(discarded_episodes),

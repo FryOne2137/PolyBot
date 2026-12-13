@@ -93,7 +93,9 @@ def evaluate_mcts_value_matrix(
     }
 
 
-def _position_fingerprint(request: Mapping[str, np.ndarray], row: int) -> str:
+def _position_fingerprint(
+    request: Mapping[str, np.ndarray], row: int, *, legacy_previews: bool = False,
+) -> str:
     """Check that replay restored the public inputs used in the original search."""
     digest = sha256()
     for key in (
@@ -104,8 +106,13 @@ def _position_fingerprint(request: Mapping[str, np.ndarray], row: int) -> str:
     ):
         digest.update(np.asarray(request[key][row]).tobytes())
     legal = np.asarray(request["action_mask"][row], dtype=bool)
-    for key in ("action_id", "action_features"):
-        digest.update(request[key][row, legal].tobytes())
+    digest.update(request["action_id"][row, legal].tobytes())
+    features = request["action_features"][row, legal]
+    if legacy_previews:
+        features[:, 15:17] = -1
+    elif "event_features" in request:
+        digest.update(request["event_features"][row].tobytes())
+    digest.update(features.tobytes())
     return digest.hexdigest()
 
 
@@ -135,15 +142,15 @@ def _true_map_worlds(
     search: RoutedPoolSearch,
     request: Mapping[str, np.ndarray],
 ) -> np.ndarray:
-    # Preserve each observer's visible tokens and fog mask. Replace only
-    # hidden-map hypotheses, keeping the same ISMCTS routing and leaf model.
+    # This explicit oracle diagnostic fills hidden tiles for the same root
+    # observer. The search still derives descendants from each tested world.
     state_ids = request["state_id"]
-    public = search.pool.all_player_belief_requests()["map_tokens"]
+    public = request["map_tokens"]
     truth = search.pool.belief_targets_numpy(state_ids)
     visible = public[..., :1] == 1
-    completed = np.where(visible, public, truth[:, None])
+    completed = np.where(visible, public, truth)
     completed[..., 0] = public[..., 0]
-    worlds = np.repeat(completed[:, :, None], max(1, search.mcts.particles), axis=2)
+    worlds = np.repeat(completed[:, None], search.effective_particle_count, axis=1)
     return np.ascontiguousarray(worlds, dtype=np.int32)
 
 
@@ -152,9 +159,8 @@ def _search_submitted_maps(
     request: Mapping[str, np.ndarray],
     worlds: np.ndarray,
 ) -> Mapping[str, np.ndarray]:
-    search.pool.submit_beliefs(request["state_id"], worlds)
     active = np.ones(search.num_envs, dtype=bool)
-    return search._search_submitted_roots(request, active, 0.0, 0.0, ~active, None, None)
+    return search.search_actor_worlds(request, worlds, active, root_temperature=0.0)
 
 
 def _root_decisions(root: Mapping[str, np.ndarray]) -> list[dict[str, Any]]:
@@ -295,7 +301,10 @@ def _replay_positions(
         if not np.all(request["action_valid"][actions >= 0]):
             raise RuntimeError("a saved game action was rejected during diagnostic replay")
     for row, position in enumerate(positions):
-        if _position_fingerprint(request, row) != position.fingerprint:
+        if (
+            _position_fingerprint(request, row) != position.fingerprint
+            and _position_fingerprint(request, row, legacy_previews=True) != position.fingerprint
+        ):
             raise RuntimeError(
                 f"diagnostic replay differs from seed {position.seed}, "
                 f"move {position.prefix_length + 1}, player {position.player}"

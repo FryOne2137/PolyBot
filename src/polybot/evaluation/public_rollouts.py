@@ -8,7 +8,7 @@ import numpy as np
 
 from ..config import TrainingConfig
 from ..data.full_actions import exact_vector_env, merge_action_batches
-from ..data.polyenv_features import vector_event_action_history
+from ..data.polyenv_features import vector_event_action_history, vector_event_summary
 from ..infrastructure.device import select_device
 from ..models.policy_value_belief import PolicyValueBeliefNet
 from ..training.routed_self_play_pool import routed_public_policy_value
@@ -32,7 +32,7 @@ class PublicRolloutPool:
         num_envs: int,
         visible_action_history: int,
     ) -> None:
-        from PolyEnv import Bardur, Imperius, VectorGameEnv
+        from PolyEnv import SelfPlayPool, VectorGameEnv
 
         self.training = training
         self.device = select_device(training.device)
@@ -40,11 +40,12 @@ class PublicRolloutPool:
         self.num_envs = num_envs
         # Single-slot environments allow explicit noncontiguous seeds and
         # duplicate seeds for the two branches. Neural inference stays batched.
-        # SelfPlayPool does not expose combat previews in its action packets.
+        self._native_event_summary = hasattr(SelfPlayPool, "step_public_into_checked")
         self._envs = [exact_vector_env(
             VectorGameEnv, num_envs=1, num_threads=1, seed=training.seed,
-            map_size=training.map_size, map_type=training.map_type, players=(Bardur, Imperius),
-            auto_reset=False, include_combat_preview=False, visible_event_history=visible_action_history,
+            map_size=training.map_size, map_type=training.map_type, players=training.player_tribes,
+            auto_reset=False, include_combat_preview=self._native_event_summary,
+            visible_event_history=visible_action_history,
         ) for _ in range(num_envs)]
         self._observations: list[dict[str, np.ndarray]] = [{} for _ in self._envs]
 
@@ -53,11 +54,11 @@ class PublicRolloutPool:
             {key: observed[key] for key in _OBSERVATION_FIELDS} for observed in self._observations
         ])
         history, history_mask = vector_event_action_history(packet)
+        if self._native_event_summary:
+            packet["event_features"] = vector_event_summary(packet)
         del packet["visible_event_features"], packet["visible_event_mask"]
         packet["visible_action_history"] = history
         packet["visible_action_history_mask"] = history_mask.astype(np.uint8)
-        # Keeping only the compact history reproduces SelfPlayPool's neutral
-        # event summary and the same public inputs used to choose the branches.
         packet["map_seed"] = self._seeds
         packet["to_play"] = packet["state"][:, 1]
         packet["agent_id"] = self._assignments[np.arange(self.num_envs), packet["to_play"]]

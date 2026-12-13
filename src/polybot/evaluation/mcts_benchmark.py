@@ -1,0 +1,192 @@
+"""Compare playing policies on the same board seeds and player seats."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from math import sqrt
+from time import perf_counter
+
+from ..training.routed_self_play_pool import evaluate_matches_pool
+
+
+def _map_schedule(map_seeds: Sequence[int]) -> tuple[int, ...]:
+    schedule = tuple(int(seed) for seed in map_seeds)
+    if not schedule or len(set(schedule)) != len(schedule):
+        raise ValueError("the benchmark requires distinct map seeds")
+    return schedule
+
+
+def paired_search_gain(
+    map_seeds: Sequence[int],
+    raw: Mapping,
+    search: Mapping,
+    raw_games: Sequence[Mapping],
+    search_games: Sequence[Mapping],
+    *,
+    baseline_name: str = "raw",
+    candidate_name: str = "mcts",
+    required_arms: Sequence[tuple[Mapping, Sequence[Mapping]]] = (),
+) -> dict:
+    schedule = _map_schedule(map_seeds)
+    expected = {(seed, seat) for seed in schedule for seat in (0, 1)}
+
+    def by_seat(rows):
+        return {(int(row["map_seed"]), int(row["model_a_player"])): row for row in rows}
+
+    arms = ((raw, raw_games), (search, search_games), *required_arms)
+    arm_rows = [by_seat(games) for _, games in arms]
+    raw_rows, search_rows = arm_rows[:2]
+    valid = all(
+        result["valid"] and len(games) == len(expected) and rows.keys() == expected
+        for (result, games), rows in zip(arms, arm_rows, strict=True)
+    )
+    report = {
+        "valid": valid,
+        "map_seeds": list(schedule),
+        "planned_games_per_arm": len(expected),
+        "score_gain": None,
+        "score_gain_lower_95": None,
+        "score_gain_upper_95": None,
+        "terminal_score_gain": None,
+        "terminal_paired_maps": 0,
+        "paired_maps": [],
+    }
+    if required_arms:
+        report["terminal_map_seeds"] = []
+    if not valid:
+        compared_names = "benchmark arms" if required_arms else f"{baseline_name} and {candidate_name}"
+        report["invalid_reason"] = next(
+            (
+                result["invalid_reason"]
+                for result, _ in arms
+                if not result["valid"] and result.get("invalid_reason")
+            ),
+            f"{compared_names} did not complete the same map and seat schedule",
+        )
+        return report
+
+    pairs = []
+    for seed in schedule:
+        raw_pair = [raw_rows[seed, seat] for seat in (0, 1)]
+        search_pair = [search_rows[seed, seat] for seat in (0, 1)]
+        raw_score = sum(float(game["score_a"]) for game in raw_pair) / 2
+        search_score = sum(float(game["score_a"]) for game in search_pair) / 2
+        pairs.append({
+            "map_seed": seed,
+            f"{baseline_name}_score": raw_score,
+            f"{candidate_name}_score": search_score,
+            "gain": search_score - raw_score,
+            "truncated_games": sum(int(game["truncated"]) for game in raw_pair + search_pair),
+        })
+    gains = [pair["gain"] for pair in pairs]
+    mean = sum(gains) / len(gains)
+    report.update(score_gain=mean, paired_maps=pairs)
+    truncated_seeds = {
+        int(game["map_seed"]) for _, games in arms for game in games if game["truncated"]
+    }
+    terminal_pairs = [pair for pair in pairs if pair["map_seed"] not in truncated_seeds]
+    report["terminal_paired_maps"] = len(terminal_pairs)
+    if required_arms:
+        report["terminal_map_seeds"] = [pair["map_seed"] for pair in terminal_pairs]
+    if terminal_pairs:
+        report["terminal_score_gain"] = sum(pair["gain"] for pair in terminal_pairs) / len(terminal_pairs)
+    # Treat a map, including both seats, as one observation. The normal
+    # interval is descriptive, particularly with a small number of maps.
+    squared_deviation = sum((gain - mean) ** 2 for gain in gains)
+    if len(gains) > 1 and terminal_pairs and squared_deviation > 0.0:
+        standard_error = sqrt(squared_deviation / (len(gains) * (len(gains) - 1)))
+        report["score_gain_lower_95"] = max(-1.0, mean - 1.96 * standard_error)
+        report["score_gain_upper_95"] = min(1.0, mean + 1.96 * standard_error)
+    return report
+
+
+def evaluate_mcts_search_gain(model_a, model_b, training, mcts, map_seeds, **pool_options):
+    schedule = _map_schedule(map_seeds)
+    paired_seeds = tuple(seed for seed in schedule for _ in range(2))
+    options = dict(
+        pool_options,
+        model_b_uses_mcts=False,
+        map_seeds=paired_seeds,
+        replace_failed_pairs=False,
+    )
+    raw_games, search_games = [], []
+    args = (model_a, model_b, training, mcts, len(paired_seeds))
+    raw = evaluate_matches_pool(*args, model_a_uses_mcts=False, game_callback=raw_games.append, **options)
+    search = evaluate_matches_pool(*args, game_callback=search_games.append, **options)
+    return {
+        "raw": raw,
+        "mcts": search,
+        **paired_search_gain(schedule, raw, search, raw_games, search_games),
+    }
+
+
+def evaluate_mcts_turn_reply(model_a, model_b, training, mcts, map_seeds, *, turn_reply, **pool_options):
+    """Compare native MCTS and turn-reply variants against a fixed raw opponent.
+
+    With follow-up enabled, terminal gains use the maps where all three arms
+    finish both seats. Scheduled-horizon gains treat a move cap as a draw.
+    """
+    if turn_reply is None:
+        raise ValueError("the benchmark requires a turn-reply configuration")
+    schedule = _map_schedule(map_seeds)
+    paired_seeds = tuple(seed for seed in schedule for _ in range(2))
+    args = (model_a, model_b, training, mcts, len(paired_seeds))
+    options = dict(
+        pool_options,
+        model_a_uses_mcts=True,
+        model_b_uses_mcts=False,
+        map_seeds=paired_seeds,
+        replace_failed_pairs=False,
+    )
+
+    def run_arm(label, **arm_options):
+        rows = []
+        started = perf_counter()
+        result = evaluate_matches_pool(*args, **dict(
+            options, model_a_label=label, game_callback=rows.append, **arm_options,
+        ))
+        elapsed = perf_counter() - started
+        report = {**result, "elapsed_seconds": elapsed}
+        if result["valid"]:
+            terminal_scores = [game["score_a"] for game in rows if not game["truncated"]]
+            report.update(
+                terminal_games=len(terminal_scores),
+                terminal_wins=terminal_scores.count(1.0),
+                terminal_draws=terminal_scores.count(0.5),
+                terminal_losses=terminal_scores.count(0.0),
+                truncated_games=len(rows) - len(terminal_scores),
+            )
+        return report, rows
+
+    use_followup = turn_reply.third_turn_max_actions > 0
+    reply_config = replace(turn_reply, third_turn_max_actions=0) if use_followup else turn_reply
+    arms = {
+        "baseline": run_arm("baseline MCTS"),
+        "turn_reply": run_arm("MCTS with turn reply", turn_reply=reply_config),
+    }
+    if use_followup:
+        arms["turn_followup"] = run_arm("MCTS with turn reply and follow-up", turn_reply=turn_reply)
+
+    def compare(baseline_name, candidate_name):
+        baseline, baseline_games = arms[baseline_name]
+        candidate, candidate_games = arms[candidate_name]
+        baseline_seconds = baseline["elapsed_seconds"]
+        candidate_seconds = candidate["elapsed_seconds"]
+        common_arms = tuple(arm for name, arm in arms.items() if name not in (baseline_name, candidate_name))
+        return {
+            "overhead_seconds": candidate_seconds - baseline_seconds,
+            "elapsed_ratio": candidate_seconds / baseline_seconds if baseline_seconds > 0 else None,
+            **paired_search_gain(
+                schedule, baseline, candidate, baseline_games, candidate_games,
+                baseline_name=baseline_name, candidate_name=candidate_name,
+                required_arms=common_arms,
+            ),
+        }
+
+    report = {name: result for name, (result, _) in arms.items()}
+    report.update(compare("baseline", "turn_reply"))
+    if use_followup:
+        report["turn_followup_vs_baseline"] = compare("baseline", "turn_followup")
+        report["turn_followup_vs_turn_reply"] = compare("turn_reply", "turn_followup")
+    return report

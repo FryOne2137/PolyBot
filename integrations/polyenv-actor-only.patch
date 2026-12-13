@@ -1,0 +1,793 @@
+diff --git a/src/python/bindings.cpp b/src/python/bindings.cpp
+index 037e64f..5c7d0b9 100644
+--- a/src/python/bindings.cpp
++++ b/src/python/bindings.cpp
+@@ -62,10 +62,18 @@ namespace {
+ // affected-unit lists and would make a 256--1024 action window prohibitively
+ // expensive for a batched MCTS evaluator.
+ static constexpr size_t kVisibleActionHistoryFeatureCount = 12;
++static constexpr size_t kVisibleEventSummarySize = 12;
++
++struct VisibleEventSummaryFields {
++    int32_t damage = 0;
++    bool destroyed = false;
++    bool sourceDestroyed = false;
++};
+ 
+ struct VisibleActionHistoryEntry {
+     std::shared_ptr<const VisibleActionHistoryEntry> parent;
+     std::array<int32_t, kVisibleActionHistoryFeatureCount> features{};
++    VisibleEventSummaryFields summary;
+     uint32_t length = 0;
+ };
+ 
+@@ -74,11 +82,13 @@ using VisibleActionHistories = std::vector<VisibleActionHistory>;
+ 
+ static VisibleActionHistory appendVisibleActionHistory(
+     VisibleActionHistory parent,
+-    const int32_t* features)
++    const int32_t* features,
++    VisibleEventSummaryFields summary)
+ {
+     auto entry = std::make_shared<VisibleActionHistoryEntry>();
+     entry->parent = std::move(parent);
+     std::copy_n(features, kVisibleActionHistoryFeatureCount, entry->features.begin());
++    entry->summary = summary;
+     entry->length = !entry->parent ? 1u
+         : (entry->parent->length == std::numeric_limits<uint32_t>::max()
+             ? std::numeric_limits<uint32_t>::max()
+@@ -94,8 +104,10 @@ static void writeVisibleActionHistoryWindow(
+     int32_t* featuresOut,
+     uint8_t* maskOut,
+     int32_t* lengthOut,
+-    size_t historyLength)
++    size_t historyLength,
++    float* summaryOut = nullptr)
+ {
++    if (summaryOut) std::fill_n(summaryOut, kVisibleEventSummarySize, 0.0f);
+     if (historyLength == 0) {
+         *lengthOut = 0;
+         return;
+@@ -108,6 +120,8 @@ static void writeVisibleActionHistoryWindow(
+     std::fill_n(featuresOut, historyLength * kVisibleActionHistoryFeatureCount, int32_t{0});
+     std::fill_n(maskOut, historyLength, uint8_t{0});
+ 
++    if (summaryOut) summaryOut[0] = static_cast<float>(std::min(count, size_t{128})) / 128.0f;
++    int damage = 0;
+     VisibleActionHistory entry = head;
+     for (size_t copied = 0; copied < count; ++copied) {
+         if (!entry) {
+@@ -117,8 +131,16 @@ static void writeVisibleActionHistoryWindow(
+         std::copy(entry->features.begin(), entry->features.end(),
+                   featuresOut + row * kVisibleActionHistoryFeatureCount);
+         maskOut[row] = 1;
++        if (summaryOut) {
++            const int32_t type = entry->features[0];
++            if (type >= 0 && type < 8) summaryOut[1 + type] += 1.0f / 32.0f;
++            damage += std::min(200, std::max(0, entry->summary.damage));
++            if (entry->summary.destroyed) summaryOut[10] += 1.0f / 16.0f;
++            if (entry->summary.sourceDestroyed) summaryOut[11] += 1.0f / 16.0f;
++        }
+         entry = entry->parent;
+     }
++    if (summaryOut) summaryOut[9] = static_cast<float>(std::min(damage, 200)) / 200.0f;
+ }
+ 
+ static py::object jsonToPy(const json& value) {
+@@ -1151,7 +1173,9 @@ public:
+     // complete path history.
+     GameEnv cloneForMcts() const {
+         ensureState();
+-        return GameEnv(session_->cloneForSearch(), mapSize_, tribesRaw_, seed_, unitsJsonPath_, mapType_);
++        GameEnv cloned(session_->cloneForSearch(), mapSize_, tribesRaw_, seed_, unitsJsonPath_, mapType_);
++        cloned.beliefScoreOffset_ = beliefScoreOffset_;
++        return cloned;
+     }
+ 
+     // A belief particle can become inconsistent with a previously expanded
+@@ -1224,7 +1248,8 @@ public:
+     bool writeVisibleActionHistoryToken(
+         PlayerId observer,
+         uint64_t actionSequence,
+-        int32_t* out) const
++        int32_t* out,
++        VisibleEventSummaryFields& summary) const
+     {
+         ensureState();
+         if (observer == kNoPlayer || actionSequence == std::numeric_limits<uint64_t>::max()) {
+@@ -1263,6 +1288,7 @@ public:
+         out[9] = event.targetObservedUnitId;
+         out[10] = detailKind;
+         out[11] = detailValue;
++        summary = {event.damage, event.unitDestroyed, event.sourceUnitDestroyed};
+         return true;
+     }
+ 
+@@ -2808,6 +2834,7 @@ public:
+         const uint32_t beliefSeed = beliefSession->state.getGame().getWorldSeed();
+         GameEnv result(std::move(beliefSession), source.getMap().getWidth(), tribesRaw_, beliefSeed, unitsJsonPath_, mapType_);
+         result.initializeObservationKnowledgeFromCurrentVisibility();
++        result.anchorPublicScoresFrom(*this);
+         return result;
+     }
+ 
+@@ -2859,6 +2886,7 @@ public:
+         const uint32_t beliefSeed = beliefSession->state.getGame().getWorldSeed();
+         GameEnv result(std::move(beliefSession), source.getMap().getWidth(), tribesRaw_, beliefSeed, unitsJsonPath_, mapType_);
+         result.initializeObservationKnowledgeFromCurrentVisibility();
++        result.anchorPublicScoresFrom(*this);
+         return result;
+     }
+ 
+@@ -3018,6 +3046,7 @@ private:
+         , mapType_(mapType) {}
+ 
+     void resetCore(bool loadUnits) {
++        beliefScoreOffset_.fill(0);
+         if (unitsJsonPath_.empty()) unitsJsonPath_ = resolveDefaultUnitsJsonPath();
+         if (loadUnits) GameDataSystem::loadUnits(unitsJsonPath_);
+ 
+@@ -3094,11 +3123,26 @@ private:
+         *initialPlayerCountOut = static_cast<int32_t>(playerCount);
+         for (size_t index = 0; index < playerCount; ++index) {
+             const PlayerId scorePlayer = static_cast<PlayerId>(index);
+-            playerScoresOut[index] = g.getPlayerScore(scorePlayer);
++            playerScoresOut[index] = publicScoreFor(scorePlayer);
+             playerScoresMaskOut[index] = 1;
+         }
+     }
+ 
++    int32_t publicScoreFor(PlayerId player) const {
++        const int64_t score = static_cast<int64_t>(session_->state.getGame().getPlayerScore(player))
++            + beliefScoreOffset_[static_cast<size_t>(player)];
++        return static_cast<int32_t>(std::clamp(score, int64_t{0},
++                                               static_cast<int64_t>(std::numeric_limits<int32_t>::max())));
++    }
++
++    void anchorPublicScoresFrom(const GameEnv& source) {
++        const Game& game = session_->state.getGame();
++        for (size_t i = 0; i < game.getPlayers().size(); ++i) {
++            const PlayerId player = static_cast<PlayerId>(i);
++            beliefScoreOffset_[i] = static_cast<int64_t>(source.publicScoreFor(player)) - game.getPlayerScore(player);
++        }
++    }
++
+     void writePlayerMapTokensFor(PlayerId perspectiveId, int32_t* out) const {
+         ensureState();
+         ensureObservationKnowledgeLayout();
+@@ -3320,6 +3364,7 @@ private:
+         GameEnv result(std::move(beliefSession), source.getMap().getWidth(), tribesRaw_, beliefSeed,
+                        unitsJsonPath_, mapType_);
+         result.initializeObservationKnowledgeFromCurrentVisibility();
++        result.anchorPublicScoresFrom(*this);
+         return result;
+     }
+ 
+@@ -3346,6 +3391,7 @@ private:
+         GameEnv result(std::move(beliefSession), source.getMap().getWidth(), tribesRaw_, beliefSeed,
+                        unitsJsonPath_, mapType_);
+         result.initializeObservationKnowledgeFromCurrentVisibility();
++        result.anchorPublicScoresFrom(*this);
+         return result;
+     }
+ 
+@@ -3500,6 +3546,7 @@ private:
+     uint32_t seed_ = 1;
+     std::string unitsJsonPath_;
+     MapType mapType_ = MapType::Lakes;
++    std::array<int64_t, kPublicScoreSlotCount> beliefScoreOffset_{};
+     mutable bool legalIdsCacheValid_ = false;
+     mutable PlayerId legalIdsCachePid_ = kNoPlayer;
+     mutable std::vector<size_t> legalIdsCache_;
+@@ -5642,10 +5689,11 @@ private:
+         const uint64_t actionSequence = child.lastActionSequenceNative();
+         std::array<int32_t, kVisibleActionHistoryFeatureCount> token{};
+         for (int player = 0; player < playerCount_; ++player) {
++            VisibleEventSummaryFields summary;
+             if (child.writeVisibleActionHistoryToken(
+-                    static_cast<PlayerId>(player), actionSequence, token.data())) {
++                    static_cast<PlayerId>(player), actionSequence, token.data(), summary)) {
+                 histories[static_cast<size_t>(player)] = appendVisibleActionHistory(
+-                    std::move(histories[static_cast<size_t>(player)]), token.data());
++                    std::move(histories[static_cast<size_t>(player)]), token.data(), summary);
+             }
+         }
+         return histories;
+@@ -5991,7 +6039,7 @@ private:
+                     totalLegalCountData + row,
+                     actionTruncatedData + row,
+                     static_cast<size_t>(maxActions_),
+-                    false);
++                    true);
+                 leafIdData[row] = selection.id;
+                 treeIdData[row] = static_cast<int32_t>(selection.treeIndex);
+                 toPlayData[row] = static_cast<int32_t>(selection.node->toPlay);
+@@ -6149,7 +6197,8 @@ private:
+         int32_t* featuresOut,
+         uint8_t* maskOut,
+         int32_t* lengthOut,
+-        size_t historyLength) const
++        size_t historyLength,
++        float* summaryOut) const
+     {
+         std::vector<const Node*> nodes(rows, nullptr);
+         {
+@@ -6172,6 +6221,7 @@ private:
+             for (size_t row = begin; row < end; ++row) {
+                 if (historyLength == 0) {
+                     lengthOut[row] = 0;
++                    std::fill_n(summaryOut + row * kVisibleEventSummarySize, kVisibleEventSummarySize, 0.0f);
+                     continue;
+                 }
+                 const Node& node = *nodes[row];
+@@ -6186,7 +6236,8 @@ private:
+                     featuresOut + row * historyLength * kVisibleActionHistoryFeatureCount,
+                     maskOut + row * historyLength,
+                     lengthOut + row,
+-                    historyLength);
++                    historyLength,
++                    summaryOut + row * kVisibleEventSummarySize);
+             }
+         });
+     }
+@@ -7142,6 +7193,49 @@ public:
+     // Both forms are contiguous int32, validated atomically and never clone a
+     // live hidden world into a search root.
+     void submitBeliefs(py::array stateIds, py::array completedMapTokens) {
++        if (completedMapTokens.ndim() != 3) {
++            throw std::invalid_argument(
++                "submit_beliefs requires current-observer maps with shape [num_envs, tiles, 24]; "
++                "use submit_actor_beliefs for a masked search");
++        }
++        submitBeliefsImpl(stateIds, completedMapTokens, {});
++    }
++
++    void submitAllObserverBeliefsForAnalysis(py::array stateIds, py::array completedMapTokens) {
++        if (completedMapTokens.ndim() != 4 && completedMapTokens.ndim() != 5) {
++            throw std::invalid_argument("analysis-only all-observer beliefs require a player axis");
++        }
++        submitBeliefsImpl(stateIds, completedMapTokens, {});
++    }
++
++    void submitActorBeliefs(py::array stateIds, py::array completedMapTokens, py::array searchMask) {
++        if (completedMapTokens.ndim() != 3) {
++            throw std::invalid_argument("actor beliefs must have shape [num_envs, tiles, 24]");
++        }
++        auto mask = parseSearchMask(searchMask);
++        if (std::none_of(mask.begin(), mask.end(), [](uint8_t value) { return value != 0; })) {
++            throw std::invalid_argument("actor belief submission requires at least one searched slot");
++        }
++        submitBeliefsImpl(stateIds, completedMapTokens, std::move(mask));
++    }
++
++    void clearActorSearch(py::array stateIds) {
++        const auto ids = requireContiguousArray<uint64_t>(stateIds, "state_ids");
++        if (ids.ndim() != 1 || ids.shape(0) != numEnvs_) {
++            throw std::invalid_argument("state_ids must have shape [num_envs]");
++        }
++        std::lock_guard lock(apiMutex_);
++        requireCurrentStateIds(ids.data());
++        if (mcts_->pendingCount() != 0) {
++            throw std::logic_error("cannot clear a search while leaf evaluations are pending");
++        }
++        searchActive_ = false;
++        restrictedSearchMask_.clear();
++    }
++
++private:
++    void submitBeliefsImpl(py::array stateIds, py::array completedMapTokens,
++                           std::vector<uint8_t> searchMask) {
+         auto ids = requireContiguousArray<uint64_t>(stateIds, "state_ids");
+         auto tokens = requireContiguousArray<int32_t>(completedMapTokens, "completed_map_tokens");
+         if (ids.ndim() != 1 || ids.shape(0) != numEnvs_) {
+@@ -7182,6 +7276,7 @@ public:
+                 std::vector<std::optional<GameEnv>> built(envs_.size());
+                 pool_.parallelFor(envs_.size(), [&](size_t begin, size_t end) {
+                     for (size_t i = begin; i < end; ++i) {
++                        if (!searchMask.empty() && searchMask[i] == 0) continue;
+                         GameEnv belief = envs_[i].makeBeliefEnvFromCurrentPlayerFlatTokens(
+                             tokenData + i * tokenStride,
+                             tiles,
+@@ -7201,12 +7296,35 @@ public:
+ 
+                 std::vector<GameEnv> roots;
+                 roots.reserve(built.size());
+-                for (std::optional<GameEnv>& root : built) {
+-                    if (!root) throw std::logic_error("belief build completed without a root");
+-                    roots.emplace_back(std::move(*root));
++                std::optional<GameEnv> unusedRoot;
++                if (!searchMask.empty() && std::find(searchMask.begin(), searchMask.end(), 0) != searchMask.end()) {
++                    // A detached placeholder maintains the scheduler's slot layout. The mask
++                    // excludes these slots from selection and no live game is cloned for them.
++                    const auto first = std::find_if(built.begin(), built.end(), [](const auto& root) {
++                        return root.has_value();
++                    });
++                    if (first == built.end()) throw std::logic_error("actor search has no active root");
++                    unusedRoot.emplace(first->value().cloneForMcts());
++                }
++                for (size_t env = 0; env < built.size(); ++env) {
++                    if (built[env]) {
++                        roots.emplace_back(std::move(*built[env]));
++                    } else if (unusedRoot && searchMask[env] == 0) {
++                        roots.emplace_back(unusedRoot->cloneForMcts());
++                    } else {
++                        throw std::logic_error("belief build completed without a root");
++                    }
++                }
++                std::vector<VisibleActionHistories> actorHistories(
++                    envs_.size(), VisibleActionHistories(static_cast<size_t>(playerCount_)));
++                for (size_t env = 0; env < envs_.size(); ++env) {
++                    if (!searchMask.empty() && searchMask[env] == 0) continue;
++                    const size_t actor = static_cast<size_t>(envs_[env].currentPlayerNative());
++                    if (actor < static_cast<size_t>(playerCount_)) {
++                        actorHistories[env][actor] = liveVisibleActionHistories_[env][actor];
++                    }
+                 }
+-                mcts_->resetRoots(
+-                    std::move(roots), liveVisibleActionHistories_, visibleActionHistory_ > 0);
++                mcts_->resetRoots(std::move(roots), std::move(actorHistories), visibleActionHistory_ > 0);
+             } else {
+                 const size_t players = static_cast<size_t>(playerCount_);
+                 const size_t particles = multiParticleIsmcts
+@@ -7272,14 +7390,18 @@ public:
+                 mcts_->resetRootsIsmcts(std::move(roots), std::move(forests),
+                                         liveVisibleActionHistories_, visibleActionHistory_ > 0);
+             }
++            restrictedSearchMask_ = std::move(searchMask);
+             searchActive_ = true;
+         }
+     }
+ 
++public:
+     py::dict selectLeaves(int maxLeaves = 0) {
+         std::lock_guard lock(apiMutex_);
+         requireActiveSearch();
+-        py::dict out = mcts_->selectLeaves(maxLeaves);
++        py::dict out = restrictedSearchMask_.empty()
++            ? mcts_->selectLeaves(maxLeaves)
++            : mcts_->selectLeavesMasked(restrictedSearchMask_.data(), maxLeaves);
+         auto leafIds = py::array_t<uint64_t, py::array::c_style>::ensure(out["leaf_id"]);
+         if (!leafIds || leafIds.ndim() != 1) {
+             throw std::logic_error("MCTS returned an invalid leaf_id batch");
+@@ -7291,12 +7413,14 @@ public:
+                 py::gil_scoped_release release;
+                 mcts_->writePendingLeafVisibleActionHistory(
+                     leafIds.data(), rows, history.features.mutable_data(), history.mask.mutable_data(),
+-                    history.length.mutable_data(), static_cast<size_t>(visibleActionHistory_));
++                    history.length.mutable_data(), static_cast<size_t>(visibleActionHistory_),
++                    history.summary.mutable_data());
+             }
+             attachLeafPositionMetadata(out);
+             out["visible_action_history"] = std::move(history.features);
+             out["visible_action_history_mask"] = std::move(history.mask);
+             out["visible_action_history_length"] = std::move(history.length);
++            out["event_features"] = std::move(history.summary);
+         } catch (...) {
+             mcts_->cancelPendingLeafIds(leafIds.data(), rows);
+             throw;
+@@ -7317,7 +7441,9 @@ public:
+ 
+         std::lock_guard lock(apiMutex_);
+         requireActiveSearch();
+-        const int count = mcts_->selectLeavesInto(buffers, maxLeaves);
++        const int count = restrictedSearchMask_.empty()
++            ? mcts_->selectLeavesInto(buffers, maxLeaves)
++            : mcts_->selectLeavesMaskedInto(buffers, restrictedSearchMask_.data(), maxLeaves);
+         try {
+             attachLeafPositionMetadata(leaf, position, static_cast<size_t>(count));
+             {
+@@ -7325,7 +7451,7 @@ public:
+                 mcts_->writePendingLeafVisibleActionHistory(
+                     leaf.leafId.data(), static_cast<size_t>(count), history.features.mutable_data(),
+                     history.mask.mutable_data(), history.length.mutable_data(),
+-                    static_cast<size_t>(visibleActionHistory_));
++                    static_cast<size_t>(visibleActionHistory_), history.summary.mutable_data());
+             }
+         } catch (...) {
+             mcts_->cancelPendingLeafIds(leaf.leafId.data(), static_cast<size_t>(count));
+@@ -7338,10 +7464,11 @@ public:
+     // before MCTS is entered, so a bad caller tensor cannot leave a tree
+     // pending.  Slots set to zero are not traversed or mutated.
+     py::dict selectLeavesMasked(py::array searchMask, py::object maxLeaves = py::none()) {
+-        const auto mask = parseSearchMask(searchMask);
++        auto mask = parseSearchMask(searchMask);
+         const int limit = parseOptionalMaxLeaves(maxLeaves);
+         std::lock_guard lock(apiMutex_);
+         requireActiveSearch();
++        intersectSearchMask(mask);
+         py::dict out = mcts_->selectLeavesMasked(mask.data(), limit);
+         auto leafIds = py::array_t<uint64_t, py::array::c_style>::ensure(out["leaf_id"]);
+         if (!leafIds || leafIds.ndim() != 1) {
+@@ -7354,12 +7481,14 @@ public:
+                 py::gil_scoped_release release;
+                 mcts_->writePendingLeafVisibleActionHistory(
+                     leafIds.data(), rows, history.features.mutable_data(), history.mask.mutable_data(),
+-                    history.length.mutable_data(), static_cast<size_t>(visibleActionHistory_));
++                    history.length.mutable_data(), static_cast<size_t>(visibleActionHistory_),
++                    history.summary.mutable_data());
+             }
+             attachLeafPositionMetadata(out);
+             out["visible_action_history"] = std::move(history.features);
+             out["visible_action_history_mask"] = std::move(history.mask);
+             out["visible_action_history_length"] = std::move(history.length);
++            out["event_features"] = std::move(history.summary);
+         } catch (...) {
+             mcts_->cancelPendingLeafIds(leafIds.data(), rows);
+             throw;
+@@ -7370,7 +7499,7 @@ public:
+     int selectLeavesMaskedInto(
+         const py::dict& buffers, py::array searchMask, py::object maxLeaves = py::none())
+     {
+-        const auto mask = parseSearchMask(searchMask);
++        auto mask = parseSearchMask(searchMask);
+         const int limit = parseOptionalMaxLeaves(maxLeaves);
+         const size_t capacity = leafCapacity(limit);
+         MctsPool::LeafBatch leaf(buffers, capacity, tileCount(), static_cast<size_t>(maxActions_));
+@@ -7381,6 +7510,7 @@ public:
+ 
+         std::lock_guard lock(apiMutex_);
+         requireActiveSearch();
++        intersectSearchMask(mask);
+         const int count = mcts_->selectLeavesMaskedInto(buffers, mask.data(), limit);
+         try {
+             attachLeafPositionMetadata(leaf, position, static_cast<size_t>(count));
+@@ -7389,7 +7519,7 @@ public:
+                 mcts_->writePendingLeafVisibleActionHistory(
+                     leaf.leafId.data(), static_cast<size_t>(count), history.features.mutable_data(),
+                     history.mask.mutable_data(), history.length.mutable_data(),
+-                    static_cast<size_t>(visibleActionHistory_));
++                    static_cast<size_t>(visibleActionHistory_), history.summary.mutable_data());
+             }
+         } catch (...) {
+             mcts_->cancelPendingLeafIds(leaf.leafId.data(), static_cast<size_t>(count));
+@@ -7482,6 +7612,8 @@ public:
+                            static_cast<py::ssize_t>(visibleActionHistory_)));
+         addShape("visible_action_history_length", py::dtype::of<int32_t>(),
+             py::make_tuple(static_cast<py::ssize_t>(capacity)));
++        addShape("event_features", py::dtype::of<float>(),
++            py::make_tuple(static_cast<py::ssize_t>(capacity), kVisibleEventSummarySize));
+         return out;
+     }
+ 
+@@ -7620,6 +7752,16 @@ public:
+     }
+ 
+     void stepIntoChecked(py::array actionIds, py::array stateIds, const py::dict& buffers) {
++        stepIntoCheckedImpl(actionIds, stateIds, buffers, true);
++    }
++
++    void stepPublicIntoChecked(py::array actionIds, py::array stateIds, const py::dict& buffers) {
++        stepIntoCheckedImpl(actionIds, stateIds, buffers, false);
++    }
++
++private:
++    void stepIntoCheckedImpl(py::array actionIds, py::array stateIds, const py::dict& buffers,
++                             bool requireSearch) {
+         if (!actionIds.dtype().is(py::dtype::of<int32_t>()) ||
+             actionIds.ndim() != 1 || actionIds.shape(0) != numEnvs_) {
+             throw std::invalid_argument(
+@@ -7647,7 +7789,7 @@ public:
+             py::gil_scoped_release release;
+             std::lock_guard lock(apiMutex_);
+             requireCurrentStateIds(copiedStateIds.data());
+-            requireActiveSearch();
++            if (requireSearch) requireActiveSearch();
+             if (mcts_->pendingCount() != 0) {
+                 throw std::logic_error("cannot step SelfPlayPool while MCTS leaf evaluations are pending");
+             }
+@@ -7661,6 +7803,7 @@ public:
+         }
+     }
+ 
++public:
+     py::dict beliefBatchSpec() const {
+         const py::ssize_t batch = static_cast<py::ssize_t>(numEnvs_);
+         const py::ssize_t tiles = static_cast<py::ssize_t>(tileCount());
+@@ -7703,6 +7846,7 @@ public:
+         add("visible_action_history_mask", py::dtype::of<uint8_t>(),
+             py::make_tuple(batch, visibleActionHistory_));
+         add("visible_action_history_length", py::dtype::of<int32_t>(), py::make_tuple(batch));
++        add("event_features", py::dtype::of<float>(), py::make_tuple(batch, kVisibleEventSummarySize));
+         return out;
+     }
+ 
+@@ -8181,7 +8325,8 @@ private:
+             : features({static_cast<py::ssize_t>(rows), static_cast<py::ssize_t>(historyLength),
+                         static_cast<py::ssize_t>(kVisibleActionHistoryFeatureCount)})
+             , mask({static_cast<py::ssize_t>(rows), static_cast<py::ssize_t>(historyLength)})
+-            , length(static_cast<py::ssize_t>(rows)) {}
++            , length(static_cast<py::ssize_t>(rows))
++            , summary({static_cast<py::ssize_t>(rows), static_cast<py::ssize_t>(kVisibleEventSummarySize)}) {}
+ 
+         VisibleActionHistoryBatch(const py::dict& buffers, size_t rows, size_t historyLength)
+             : features(requireWritableBatchArray<int32_t>(
+@@ -8193,11 +8338,14 @@ private:
+                                                             static_cast<py::ssize_t>(historyLength)}))
+             , length(requireWritableBatchArray<int32_t>(
+                 buffers, "visible_action_history_length", {static_cast<py::ssize_t>(rows)}))
++            , summary(requireWritableBatchArray<float>(buffers, "event_features",
++                {static_cast<py::ssize_t>(rows), static_cast<py::ssize_t>(kVisibleEventSummarySize)}))
+         {
+-            const std::array<std::pair<const char*, const py::array*>, 3> arrays{{
++            const std::array<std::pair<const char*, const py::array*>, 4> arrays{{
+                 {"visible_action_history", &features},
+                 {"visible_action_history_mask", &mask},
+                 {"visible_action_history_length", &length},
++                {"event_features", &summary},
+             }};
+             validateNonOverlappingBatchStorage(arrays);
+         }
+@@ -8205,6 +8353,7 @@ private:
+         py::array_t<int32_t> features;
+         py::array_t<uint8_t> mask;
+         py::array_t<int32_t> length;
++        py::array_t<float> summary;
+     };
+ 
+     struct BeliefRequestBatch {
+@@ -8243,7 +8392,8 @@ private:
+                                     static_cast<py::ssize_t>(kVisibleActionHistoryFeatureCount)})
+             , visibleActionHistoryMask({static_cast<py::ssize_t>(rows),
+                                         static_cast<py::ssize_t>(historyLength)})
+-            , visibleActionHistoryLength(static_cast<py::ssize_t>(rows)) {}
++            , visibleActionHistoryLength(static_cast<py::ssize_t>(rows))
++            , eventSummary({static_cast<py::ssize_t>(rows), static_cast<py::ssize_t>(kVisibleEventSummarySize)}) {}
+ 
+         BeliefRequestBatch(const py::dict& buffers, size_t rows, size_t tiles,
+                            size_t maxActions, int playerCount, size_t historyLength)
+@@ -8310,8 +8460,10 @@ private:
+                                                             static_cast<py::ssize_t>(historyLength)}))
+             , visibleActionHistoryLength(requireWritableBatchArray<int32_t>(
+                 buffers, "visible_action_history_length", {static_cast<py::ssize_t>(rows)}))
++            , eventSummary(requireWritableBatchArray<float>(buffers, "event_features",
++                {static_cast<py::ssize_t>(rows), static_cast<py::ssize_t>(kVisibleEventSummarySize)}))
+         {
+-            const std::array<std::pair<const char*, const py::array*>, 28> arrays{{
++            const std::array<std::pair<const char*, const py::array*>, 29> arrays{{
+                 {"map_tokens", &mapTokens},
+                 {"state", &state},
+                 {"own_techs", &ownTechs}, {"own_tribe", &ownTribe},
+@@ -8338,6 +8490,7 @@ private:
+                 {"visible_action_history", &visibleActionHistory},
+                 {"visible_action_history_mask", &visibleActionHistoryMask},
+                 {"visible_action_history_length", &visibleActionHistoryLength},
++                {"event_features", &eventSummary},
+             }};
+             validateNonOverlappingBatchStorage(arrays);
+         }
+@@ -8372,6 +8525,7 @@ private:
+             out["visible_action_history"] = std::move(visibleActionHistory);
+             out["visible_action_history_mask"] = std::move(visibleActionHistoryMask);
+             out["visible_action_history_length"] = std::move(visibleActionHistoryLength);
++            out["event_features"] = std::move(eventSummary);
+             return out;
+         }
+ 
+@@ -8403,6 +8557,7 @@ private:
+         py::array_t<int32_t> visibleActionHistory;
+         py::array_t<uint8_t> visibleActionHistoryMask;
+         py::array_t<int32_t> visibleActionHistoryLength;
++        py::array_t<float> eventSummary;
+     };
+ 
+     static void validateLeafBatchStorage(
+@@ -8410,7 +8565,7 @@ private:
+         const LeafPositionBatch& position,
+         const VisibleActionHistoryBatch& history)
+     {
+-        const std::array<std::pair<const char*, const py::array*>, 26> arrays{{
++        const std::array<std::pair<const char*, const py::array*>, 27> arrays{{
+             {"map_tokens", &leaf.mapTokens},
+             {"state", &leaf.state},
+             {"own_techs", &leaf.ownTechs},
+@@ -8437,6 +8592,7 @@ private:
+             {"visible_action_history", &history.features},
+             {"visible_action_history_mask", &history.mask},
+             {"visible_action_history_length", &history.length},
++            {"event_features", &history.summary},
+         }};
+         validateNonOverlappingBatchStorage(arrays);
+     }
+@@ -8528,6 +8684,11 @@ private:
+         return std::min(capacity, static_cast<size_t>(maxLeaves));
+     }
+ 
++    void intersectSearchMask(std::vector<uint8_t>& mask) const {
++        if (restrictedSearchMask_.empty()) return;
++        for (size_t env = 0; env < mask.size(); ++env) mask[env] &= restrictedSearchMask_[env];
++    }
++
+     std::vector<uint8_t> parseSearchMask(const py::array& searchMask) const {
+         const auto mask = requireContiguousArray<uint8_t>(searchMask, "search_mask");
+         if (mask.ndim() != 1 || mask.shape(0) != numEnvs_) {
+@@ -8602,10 +8763,11 @@ private:
+         }
+         std::array<int32_t, kVisibleActionHistoryFeatureCount> token{};
+         for (int player = 0; player < playerCount_; ++player) {
++            VisibleEventSummaryFields summary;
+             if (envs_[envIndex].writeVisibleActionHistoryToken(
+-                    static_cast<PlayerId>(player), actionSequence, token.data())) {
++                    static_cast<PlayerId>(player), actionSequence, token.data(), summary)) {
+                 histories[static_cast<size_t>(player)] = appendVisibleActionHistory(
+-                    std::move(histories[static_cast<size_t>(player)]), token.data());
++                    std::move(histories[static_cast<size_t>(player)]), token.data(), summary);
+             }
+         }
+         // SelfPlayPool has its own compact persistent channel; it never
+@@ -8751,6 +8913,7 @@ private:
+         int32_t* historyData = out.visibleActionHistory.mutable_data();
+         uint8_t* historyMaskData = out.visibleActionHistoryMask.mutable_data();
+         int32_t* historyLengthData = out.visibleActionHistoryLength.mutable_data();
++        float* eventSummaryData = out.eventSummary.mutable_data();
+         const size_t historyLength = static_cast<size_t>(visibleActionHistory_);
+         if (advance) {
+             std::fill(completedScratchValid_.begin(), completedScratchValid_.end(), uint8_t{0});
+@@ -8817,7 +8980,7 @@ private:
+                     totalLegalCountData + i,
+                     actionTruncatedData + i,
+                     static_cast<size_t>(maxActions_),
+-                    false);
++                    true);
+                 if (requireAllActions_ && actionTruncatedData[i] != 0) {
+                     throw std::length_error(
+                         "SelfPlayPool legal action count exceeds max_actions; refusing to omit legal actions");
+@@ -8836,13 +8999,15 @@ private:
+                 const VisibleActionHistory empty;
+                 if (historyLength == 0) {
+                     historyLengthData[i] = 0;
++                    std::fill_n(eventSummaryData + i * kVisibleEventSummarySize, kVisibleEventSummarySize, 0.0f);
+                 } else {
+                     writeVisibleActionHistoryWindow(
+                         history ? *history : empty,
+                         historyData + i * historyLength * kVisibleActionHistoryFeatureCount,
+                         historyMaskData + i * historyLength,
+                         historyLengthData + i,
+-                        historyLength);
++                        historyLength,
++                        eventSummaryData + i * kVisibleEventSummarySize);
+                 }
+             }
+         });
+@@ -8949,6 +9114,7 @@ private:
+     BatchThreadPool pool_;
+     std::unique_ptr<MctsPool> mcts_;
+     bool searchActive_ = false;
++    std::vector<uint8_t> restrictedSearchMask_;
+     mutable std::mutex apiMutex_;
+ };
+ 
+@@ -9274,7 +9440,15 @@ PYBIND11_MODULE(_game_engine, m) {
+              "Training-only authoritative map-token labels; never consumed by native MCTS.")
+         .def("submit_beliefs", &SelfPlayPool::submitBeliefs,
+              py::arg("state_ids"), py::arg("completed_map_tokens"),
+-             "Submit [B,T,23] roots or a [B,P,T,23]/[B,P,K,T,23] full-ISMCTS belief forest.")
++             "Submit one detached current-observer map per slot ([B,T,24]).")
++        .def("submit_all_observer_beliefs_for_analysis", &SelfPlayPool::submitAllObserverBeliefsForAnalysis,
++             py::arg("state_ids"), py::arg("completed_map_tokens"),
++             "Oracle-only legacy search using private observations from every real player.")
++        .def("submit_actor_beliefs", &SelfPlayPool::submitActorBeliefs,
++             py::arg("state_ids"), py::arg("completed_map_tokens"), py::arg("search_mask"),
++             "Search independent worlds reconstructed from the active root observer only.")
++        .def("clear_actor_search", &SelfPlayPool::clearActorSearch,
++             py::arg("state_ids"), "Clear a completed search without advancing any live game.")
+         .def("select_leaves", &SelfPlayPool::selectLeaves,
+              py::arg("max_leaves") = 0,
+              "Return a dense MCTS leaf batch for an external policy/value model.")
+@@ -9321,6 +9495,9 @@ PYBIND11_MODULE(_game_engine, m) {
+         .def("step_into_checked", &SelfPlayPool::stepIntoChecked,
+              py::arg("action_ids"), py::arg("state_ids"), py::arg("buffers"),
+              "Checked caller-owned self-play step for asynchronous policy inference.")
++        .def("step_public_into_checked", &SelfPlayPool::stepPublicIntoChecked,
++             py::arg("action_ids"), py::arg("state_ids"), py::arg("buffers"),
++             "Advance checked public actions without constructing or reading an MCTS forest.")
+         .def("belief_batch_spec", &SelfPlayPool::beliefBatchSpec,
+              "Return exact dtype and shape requirements for SelfPlayPool reusable belief buffers.")
+         .def("leaf_batch_spec", &SelfPlayPool::leafBatchSpec,
+diff --git a/src/runtime/BeliefWorldBuilder.cpp b/src/runtime/BeliefWorldBuilder.cpp
+index 3cd1413..d74c261 100644
+--- a/src/runtime/BeliefWorldBuilder.cpp
++++ b/src/runtime/BeliefWorldBuilder.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "content/units/UnitFactory.h"
+ #include "game/Game.h"
++#include "systems/UnitSystem.h"
+ 
+ namespace {
+ constexpr size_t kBeliefTokenWidth = 24;
+@@ -55,7 +56,7 @@ uint32_t deriveBeliefWorldSeed(const Game& source,
+                                 size_t columnCount) {
+     uint64_t hash = kBeliefSeedHashOffset;
+     hashU64(hash, kBeliefSeedDomain);
+-    hashU32(hash, 1u); // derivation format version
++    hashU32(hash, 2u); // derivation format version
+ 
+     // This metadata is part of the public game position.  In particular, do
+     // not read source.getWorldSeed() or source-map contents here.
+@@ -69,9 +70,7 @@ uint32_t deriveBeliefWorldSeed(const Game& source,
+ 
+     const std::vector<Player>& players = source.getPlayers();
+     hashU64(hash, static_cast<uint64_t>(players.size()));
+-    for (const Player& player : players) {
+-        hashU32(hash, static_cast<uint32_t>(player.getTribeType()));
+-    }
++    hashU32(hash, static_cast<uint32_t>(players[static_cast<size_t>(perspective)].getTribeType()));
+ 
+     // The completed token matrix is the explicit belief hypothesis.  Hash
+     // signed values through their uint32_t representation and feed bytes in a
+@@ -180,12 +179,26 @@ Game BeliefWorldBuilder::buildFlat(const Game& observedSource,
+     belief.worldSeed = deriveBeliefWorldSeed(
+         observedSource, perspective, tokens, rowCount, columnCount);
+     belief.map.init(width, height);
+-    belief.map.setActiveTribes(sourceMap.getActiveTribes());
+ 
++    // Only the observer's tribe is authoritative. A sampled capital is the
++    // strongest available tribe evidence for a simulated opponent.
++    std::vector<TribeType> tribes(observedSource.players.size(), TribeType::Unknown);
++    std::vector<bool> capitalEvidence(tribes.size(), false);
++    for (size_t tile = 0; tile < rowCount; ++tile) {
++        const int32_t* row = tokens + tile * columnCount;
++        if (row[14] != static_cast<int>(SettlementTypeEnum::City) || row[20] == 0) continue;
++        const size_t owner = static_cast<size_t>(row[16]);
++        if (tribes[owner] == TribeType::Unknown || (row[9] == 1 && !capitalEvidence[owner])) {
++            tribes[owner] = static_cast<TribeType>(row[20]);
++            capitalEvidence[owner] = row[9] == 1;
++        }
++    }
++    tribes[static_cast<size_t>(perspective)] = observedSource.players[static_cast<size_t>(perspective)].getTribeType();
++    belief.map.setActiveTribes(tribes);
+     belief.players.reserve(observedSource.players.size());
+     for (size_t i = 0; i < observedSource.players.size(); ++i) {
+         const Player& sourcePlayer = observedSource.players[i];
+-        belief.players.emplace_back(static_cast<PlayerId>(i), sourcePlayer.getTribeType(), 0, kNoCity);
++        belief.players.emplace_back(static_cast<PlayerId>(i), tribes[i], 0, kNoCity);
+         if (static_cast<PlayerId>(i) == perspective) {
+             belief.players.back().addStars(sourcePlayer.getStars());
+             for (TechId tech : sourcePlayer.getTechs()) belief.players.back().addTech(tech);
+@@ -205,6 +218,9 @@ Game BeliefWorldBuilder::buildFlat(const Game& observedSource,
+             for (BuildingTypeEnum monument : sourcePlayer.getPlacedMonuments()) {
+                 (void)belief.players.back().placeMonument(monument);
+             }
++        } else if (tribes[i] != TribeType::Unknown) {
++            const TechId startTech = Tribe::defaultStartTech(tribes[i]);
++            if (startTech != TechId::Count) belief.players.back().addTech(startTech);
+         }
+     }
+     // Pending city choices and lighthouse discoveries belong to the owning
+@@ -333,5 +349,36 @@ Game BeliefWorldBuilder::buildFlat(const Game& observedSource,
+         const int32_t* v = tokens + static_cast<size_t>(y * width + x) * columnCount;
+         if (v[0] == 1) belief.noteTileVisible(perspective, Pos{x, y});
+     }
++    // Give simulated opponents a view derived from the hypothesis. Never
++    // copy their real explored tiles or fire discovery/meeting rewards here.
++    const auto revealHypotheticalArea = [&](PlayerId player, Pos center, int radius) {
++        if (player == perspective || player == kNoPlayer) return;
++        const uint16_t bit = uint16_t(1) << player;
++        for (int dy = -radius; dy <= radius; ++dy) {
++            for (int dx = -radius; dx <= radius; ++dx) {
++                const Pos pos{center.x + dx, center.y + dy};
++                if (!belief.map.inBounds(pos)) continue;
++                Tile& tile = belief.map.at(pos);
++                tile.setVisibility(static_cast<VisibilityEnum>(static_cast<uint16_t>(tile.getVisibility()) | bit));
++                belief.noteTileVisible(player, pos);
++            }
++        }
++    };
++    for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
++        const Pos pos{x, y};
++        const int32_t* row = tokens + static_cast<size_t>(y * width + x) * columnCount;
++        if (row[6] >= 0) {
++            const City& city = belief.cities[static_cast<size_t>(row[6])];
++            revealHypotheticalArea(static_cast<PlayerId>(city.getOwnerId()), pos, 0);
++        }
++        if (row[14] == static_cast<int>(SettlementTypeEnum::City)) {
++            revealHypotheticalArea(static_cast<PlayerId>(row[16]), pos, row[9] == 1 ? 2 : 1);
++        }
++    }
++    for (const Unit& unit : belief.units) {
++        if (unit.getOwnerId() != perspective) {
++            revealHypotheticalArea(unit.getOwnerId(), unit.getPos(), UnitSystem::getVisionRange(belief, unit.getId()));
++        }
++    }
+     return belief;
+ }

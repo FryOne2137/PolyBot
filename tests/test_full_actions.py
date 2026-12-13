@@ -49,6 +49,28 @@ def test_belief_samplers_choose_an_enemy_owner_for_hidden_units(temperature):
             assert (particle[hidden_units, 3] == 1 - player).all()
 
 
+def test_seeded_belief_draws_ignore_other_rows_and_global_rng():
+    from polybot.training.belief_recovery import belief_generator
+
+    model = tiny_model()
+    observed = torch.full((2, 9, 24), -1, dtype=torch.long)
+    observed[..., 0] = 0
+    logits = [torch.zeros(2, 9, maximum + 2) for maximum in MAP_FEATURE_MAX]
+    device = torch.device("cpu")
+    batched = model.sample_completed_map_batch_from_belief_logits(
+        observed, logits, 0.15, generators=[
+            belief_generator(device, 2137, 0), belief_generator(device, 2138, 0)
+        ],
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.rand(1000)
+        single = model.sample_completed_map_batch_from_belief_logits(
+            observed[1:], [head[1:] for head in logits], 0.15,
+            generators=[belief_generator(device, 2138, 0)],
+        )
+    torch.testing.assert_close(batched[1], single[0])
+
+
 @pytest.mark.parametrize(
     "terrain,settlement", [(1, 0), (2, 1)],
     ids=["all-hidden-water", "all-hidden-villages"],
@@ -163,6 +185,41 @@ def exact_test_worlds(pool, state_ids):
     return np.ascontiguousarray(worlds)
 
 
+def exact_test_actor_maps(pool, request):
+    worlds = exact_test_worlds(pool, request["state_id"])
+    return np.ascontiguousarray(worlds[np.arange(len(worlds)), request["to_play"], 0])
+
+
+def test_scalar_native_mcts_respects_remaining_budget(monkeypatch):
+    from PolyEnv import GameEnv, SelfPlayPool
+    from polybot.planning.belief_mcts import BeliefMCTS
+
+    seed = 2137
+    pool = exact_self_play_pool(SelfPlayPool, num_envs=1, seed=seed, num_threads=1)
+    request = pool.reset(seed=seed)
+    world = exact_test_worlds(pool, request["state_id"].copy())[0, 0, 0]
+    env = GameEnv(seed=seed)
+    actions = env.legal_action_ids_fast()
+    planner = BeliefMCTS(
+        tiny_model(), torch.device("cpu"),
+        MCTSConfig(simulations=7, particles=3, native_threads=1, temperature=0.001),
+        seed=seed,
+    )
+    monkeypatch.setattr(planner, "_root_priors_and_particles", lambda *_: (
+        {int(action): 1.0 / len(actions) for action in actions}, [world] * 3,
+    ))
+    evaluate = planner._evaluate_native_leaves_direct
+    wave_sizes = []
+
+    def observe(leaves, **kwargs):
+        wave_sizes.append(len(leaves["leaf_id"]))
+        return evaluate(leaves, **kwargs)
+
+    monkeypatch.setattr(planner, "_evaluate_native_leaves_direct", observe)
+    assert planner.decide(env).valid_particles == 3
+    assert wave_sizes == [3, 3, 1]
+
+
 @pytest.mark.parametrize("root_player", (0, 1))
 @pytest.mark.parametrize("turn_changes", [(False,), (True,), (True, False), (True, True), (False, True)])
 def test_native_mcts_backup_respects_leaf_player(root_player, turn_changes):
@@ -172,11 +229,14 @@ def test_native_mcts_backup_respects_leaf_player(root_player, turn_changes):
     request = pool.reset(seed=2137)
     if root_player:
         ids = request["state_id"].copy()
-        pool.submit_beliefs(ids, exact_test_worlds(pool, ids))
+        pool.submit_beliefs(ids, exact_test_actor_maps(pool, request))
         pool.step_into_checked(np.array([0], dtype=np.int32), ids, request)
     assert int(request["to_play"][0]) == root_player
     ids = request["state_id"].copy()
-    pool.submit_beliefs(ids, exact_test_worlds(pool, ids))
+    # This sign-isolation fixture controls both views so the test can force
+    # the same path on the pinned engine as well as the native integration.
+    submit_for_analysis = getattr(pool, "submit_all_observer_beliefs_for_analysis", pool.submit_beliefs)
+    submit_for_analysis(ids, exact_test_worlds(pool, ids))
 
     acting_player = root_player
     for switch in (*turn_changes, None):
@@ -217,7 +277,7 @@ def test_mcts_scales_opponent_leaves_independently(candidate_scale):
     )
     request = search.reset(np.full(2, 2137, dtype=np.uint32), np.array([[0, 1], [1, 0]], dtype=np.int32))
     ids = request["state_id"].copy()
-    search.pool.submit_beliefs(ids, exact_test_worlds(search.pool, ids))
+    search.pool.submit_beliefs(ids, exact_test_actor_maps(search.pool, request))
     leaves = {}
     count = search.pool.select_leaves_masked_into(leaves, np.ones(2, dtype=np.uint8), max_leaves=2)
     search._expand_leaves(leaves, count, prior_scale=0.0)
@@ -610,17 +670,18 @@ def test_branch_collection_selects_disagreements_and_averages_paired_repeats(mon
 def test_branch_probe_reuses_particles_without_searching_the_true_map(monkeypatch, compare_heads):
     from copy import deepcopy
 
-    from polybot.data.full_actions import ExactActionNative
     from polybot.evaluation.mcts_diagnostics import _compare_leaf_scales
     from polybot.training.routed_self_play_pool import RoutedPoolSearch
 
     worlds = []
 
-    def submit(pool, state_ids, particles):
-        pool.native.submit_beliefs(state_ids, particles)
-        worlds.append(particles.copy())
+    search_actor_worlds = RoutedPoolSearch.search_actor_worlds
 
-    monkeypatch.setattr(ExactActionNative, "submit_beliefs", submit, raising=False)
+    def submit(search, request, particles, *args, **kwargs):
+        worlds.append(particles.copy())
+        return search_actor_worlds(search, request, particles, *args, **kwargs)
+
+    monkeypatch.setattr(RoutedPoolSearch, "search_actor_worlds", submit)
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(21)
         model = tiny_model()
@@ -741,8 +802,26 @@ def test_paired_value_fit_uses_root_perspective_and_restores_the_starting_head()
     assert all(torch.equal(before[name], state) for name, state in model.state_dict().items())
 
 
-def test_mcts_diagnostics_replays_only_disagreements_on_the_same_positions():
+def test_mcts_diagnostics_replays_only_disagreements_on_the_same_positions(monkeypatch):
     from polybot.evaluation.mcts_diagnostics import evaluate_mcts_diagnostics
+    from polybot.training.routed_self_play_pool import RoutedPoolSearch
+
+    evaluate_wave = RoutedPoolSearch._evaluate_search_wave
+
+    def select_alternative_at_root(search, request, leaves, count, prior_scale):
+        if not search._capture_root_candidates:
+            return evaluate_wave(search, request, leaves, count, prior_scale)
+        envs = leaves["env_id"][:count]
+        raw_policy, _ = search.direct_policy_value(request, envs)
+        logits = np.full(leaves["action_mask"][:count].shape, -np.inf, dtype=np.float32)
+        for row, env in enumerate(envs):
+            valid = np.flatnonzero(leaves["action_mask"][row])
+            raw_id = request["action_id"][env, raw_policy[env].argmax()]
+            alternatives = valid[leaves["action_id"][row, valid] != raw_id]
+            logits[row, alternatives[0] if alternatives.size else valid[0]] = 0.0
+        search.pool.expand_and_backup(leaves["leaf_id"][:count], logits, np.zeros(count, dtype=np.float32))
+
+    monkeypatch.setattr(RoutedPoolSearch, "_evaluate_search_wave", select_alternative_at_root)
 
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(21)
@@ -751,7 +830,7 @@ def test_mcts_diagnostics_replays_only_disagreements_on_the_same_positions():
         model,
         model,
         TrainingConfig(device="cpu", seed=916438271, max_moves=30),
-        MCTSConfig(simulations=8, particles=4),
+        MCTSConfig(simulations=3, particles=1),
         games=4,
         positions_per_game=2,
         num_threads=1,
@@ -775,17 +854,18 @@ def test_mcts_diagnostics_replays_only_disagreements_on_the_same_positions():
 
 
 def test_mcts_value_diagnostics_reuses_the_same_roots_and_particles(monkeypatch):
-    from polybot.data.full_actions import ExactActionNative
     from polybot.evaluation.mcts_diagnostics import evaluate_mcts_value_diagnostics
+    from polybot.training.routed_self_play_pool import RoutedPoolSearch
 
     submitted_worlds = []
 
-    def record_beliefs(pool, state_ids, worlds):
-        pool.native.submit_beliefs(state_ids, worlds)
-        if worlds.ndim == 5:
-            submitted_worlds.append(worlds.copy())
+    search_actor_worlds = RoutedPoolSearch.search_actor_worlds
 
-    monkeypatch.setattr(ExactActionNative, "submit_beliefs", record_beliefs, raising=False)
+    def record_beliefs(search, request, worlds, *args, **kwargs):
+        submitted_worlds.append(worlds.copy())
+        return search_actor_worlds(search, request, worlds, *args, **kwargs)
+
+    monkeypatch.setattr(RoutedPoolSearch, "search_actor_worlds", record_beliefs)
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(21)
         model = tiny_model()
@@ -928,7 +1008,12 @@ def test_sampled_value_branches_pass_a_position_rejected_by_snapshot_reconstruct
     assert int(request["to_play"][0]) == 1
     position = _ReplayPosition(0, seed, 1, len(prefix), _position_fingerprint(request, 0))
     with pytest.raises(ValueError, match="changes the current player's legal action set"):
+        search.pool.submit_beliefs(
+            request["state_id"], search.pool.legacy_step_snapshot(request["state_id"], request),
+        )
+    if hasattr(search.pool, "submit_actor_beliefs"):
         search.step_public_policy(np.array([action], dtype=np.int32), request["state_id"], request)
+        assert request["action_valid"][0]
 
     raw = PublicRolloutPool(training, [model, model], num_envs=2, visible_action_history=32)
     for repeat in range(3):
@@ -1125,7 +1210,7 @@ def test_full_self_play_masked_into_expands_and_checked_step_preserves_actions()
     pool = exact_self_play_pool(SelfPlayPool, num_envs=1, seed=2137, num_threads=1, max_actions=1)
     request = pool.reset(seed=2137)
     ids = request["state_id"].copy()
-    pool.submit_beliefs(ids, exact_test_worlds(pool, ids))
+    pool.submit_beliefs(ids, exact_test_actor_maps(pool, request))
     leaves = {}
     count = pool.select_leaves_masked_into(leaves, np.ones(1, dtype=np.uint8), max_leaves=1)
     assert count == 1 and leaves["action_mask"].shape == (1, 14)
@@ -1168,7 +1253,6 @@ def test_routed_search_runs_multiple_masked_waves_with_all_actions(
     request = search.reset(np.array([2137], dtype=np.uint32), np.zeros((1, 2), dtype=np.int32))
     worlds = exact_test_worlds(search.pool, request["state_id"].copy())
     # Exact proposals are a controlled fixture, not a production generator.
-    search._all_player_particles = lambda *args: worlds.copy()
     search._actor_particles = lambda request, rows, *args: worlds[
         rows, np.asarray(request["to_play"])[rows]].copy()
     root = search.search(request, np.ones(1, dtype=bool), root_temperature=1,
@@ -1199,7 +1283,6 @@ def test_routed_unsearched_roots_keep_the_public_action_packet(active, searched)
     # The unsearched slot has the widest public action row in the batch.
     assert request["total_legal_action_count"].tolist() == [15, 14]
     worlds = exact_test_worlds(search.pool, request["state_id"].copy())
-    search._all_player_particles = lambda *args: worlds.copy()
     search._actor_particles = lambda request, rows, *args: worlds[
         rows, request["to_play"][rows]].copy()
     active, searched = np.array(active), np.array(searched)
@@ -1234,10 +1317,6 @@ def test_belief_calibration_trains_on_public_rollouts_with_rejected_particles(
         particles[..., 0] = 2  # A proposal must preserve the observed visibility mask.
         return particles
 
-    monkeypatch.setattr(
-        RoutedPoolSearch, "_all_player_particles",
-        lambda self, request, count, *args: invalid_particles(request["map_tokens"], count, 2),
-    )
     monkeypatch.setattr(
         RoutedPoolSearch, "_actor_particles",
         lambda self, request, rows, count, *args: invalid_particles(

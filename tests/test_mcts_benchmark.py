@@ -183,20 +183,80 @@ def test_turn_followup_benchmark_uses_same_three_way_terminal_maps(monkeypatch):
     assert vs_reply["elapsed_ratio"] == 2.0
 
 
+def test_turn_reply_includes_raw_control_on_the_same_maps_and_seats(monkeypatch):
+    settings = TurnReplyConfig(third_turn_max_actions=12)
+    schedule = (17, 23, 31)
+    paired_seeds = (17, 17, 23, 23, 31, 31)
+    calls = []
+    clock = iter((0.0, 1.0, 1.0, 3.0, 3.0, 7.0, 7.0, 13.0))
+
+    def run(*args, game_callback, model_a_label, **options):
+        calls.append(options)
+        index = len(calls) - 1
+        scores = (
+            (0.5, 0, 0, 1, 0, 1),
+            (0, 0, 1, 1, 0, 0),
+            (0, 0.5, 1, 0.5, 1, 0),
+            (1, 1, 0.5, 1, 1, 1),
+        )[index]
+        for seat_index, (seed, score) in enumerate(zip(options["map_seeds"], scores, strict=True)):
+            truncated = (index, seat_index) in {(0, 0), (2, 3)}
+            game_callback(_game(seed, seat_index % 2, score, truncated=truncated))
+        result = {"valid": True}
+        if index == 3:
+            result.update(turn_reply_third_turn_scored=4, turn_reply_third_turn_changed_moves=1)
+        return result
+
+    monkeypatch.setattr(mcts_benchmark, "evaluate_matches_pool", run)
+    monkeypatch.setattr(mcts_benchmark, "perf_counter", lambda: next(clock))
+    report = mcts_benchmark.evaluate_mcts_turn_reply(
+        None, None, None, None, schedule, turn_reply=settings, include_raw=True,
+        leaf_value_scale=0.0, opponent_leaf_value_scale=1.0,
+    )
+
+    assert [call["model_a_uses_mcts"] for call in calls] == [False, True, True, True]
+    assert [call.get("turn_reply") for call in calls] == [
+        None, None, replace(settings, third_turn_max_actions=0), settings,
+    ]
+    for call in calls:
+        assert not call["model_b_uses_mcts"]
+        assert not call["replace_failed_pairs"]
+        assert call["map_seeds"] == paired_seeds
+        assert call["leaf_value_scale"] == 0.0
+        assert call["opponent_leaf_value_scale"] == 1.0
+
+    assert report["raw"]["terminal_games"] == 5
+    assert report["raw"]["terminal_wins"] == 2
+    assert report["raw"]["elapsed_seconds"] == 1.0
+    assert report["turn_followup"]["turn_reply_third_turn_scored"] == 4
+    assert report["turn_followup"]["turn_reply_third_turn_changed_moves"] == 1
+    for key, gain in (
+        ("baseline_vs_raw", -0.5), ("turn_reply_vs_raw", 0.0), ("turn_followup_vs_raw", 0.5),
+    ):
+        comparison = report[key]
+        assert comparison["valid"]
+        assert comparison["map_seeds"] == list(schedule)
+        assert comparison["planned_games_per_arm"] == len(paired_seeds)
+        assert comparison["terminal_map_seeds"] == [31]
+        assert comparison["terminal_score_gain"] == gain
+
+
 @pytest.mark.parametrize("return_invalid", (False, True))
-def test_turn_followup_benchmark_rejects_an_incomplete_arm(monkeypatch, return_invalid):
+@pytest.mark.parametrize("include_raw", (False, True))
+def test_turn_followup_benchmark_rejects_an_incomplete_arm(monkeypatch, return_invalid, include_raw):
     def run(*args, game_callback, **options):
         config = options.get("turn_reply")
         followup = config is not None and config.third_turn_max_actions > 0
         if followup and return_invalid:
             return {"valid": False, "invalid_reason": "belief recovery exhausted"}
-        game_callback(_game(17, 0, 1.0))
+        game_callback(_game(17, 0, float(options["model_a_uses_mcts"])))
         game_callback(_game(17, 0 if followup else 1, 0.0))
         return {"valid": True}
 
     monkeypatch.setattr(mcts_benchmark, "evaluate_matches_pool", run)
     report = mcts_benchmark.evaluate_mcts_turn_reply(
         None, None, None, None, (17,), turn_reply=TurnReplyConfig(third_turn_max_actions=12),
+        include_raw=include_raw,
     )
 
     expected_reason = (
@@ -209,6 +269,17 @@ def test_turn_followup_benchmark_rejects_an_incomplete_arm(monkeypatch, return_i
         assert comparison["score_gain"] is None
         assert comparison["terminal_score_gain"] is None
         assert comparison["terminal_map_seeds"] == []
+
+    if include_raw:
+        for name in ("baseline_vs_raw", "turn_reply_vs_raw"):
+            comparison = report[name]
+            assert comparison["valid"]
+            assert comparison["map_seeds"] == [17]
+            assert comparison["planned_games_per_arm"] == 2
+            assert comparison["terminal_paired_maps"] == 1
+            assert comparison["score_gain"] == comparison["terminal_score_gain"] == 0.5
+        assert not report["turn_followup_vs_raw"]["valid"]
+        assert report["turn_followup_vs_raw"]["score_gain"] is None
 
 
 def test_simulated_opponent_view_is_built_from_sampled_entities():

@@ -97,7 +97,18 @@ def main() -> None:
         "--opponent-leaf-value-scale", type=float, default=1.0,
         help="Simulated opponent leaf value scale in paired search benchmarks",
     )
+    parser.add_argument(
+        "--belief-action-mode", choices=("strict", "root_shield"),
+        help="Belief action validation in paired search benchmarks (default: strict)",
+    )
     turn_reply_options = parser.add_argument_group("mcts-turn-reply options")
+    turn_reply_options.add_argument(
+        "--turn-reply-include-raw", action="store_true", help="Include raw policy on the same maps and seats",
+    )
+    turn_reply_options.add_argument(
+        "--turn-reply-value-scale", type=float,
+        help="Scale for neural value after simulated turns, separate from tree leaves (default: 1)",
+    )
     turn_reply_options.add_argument(
         "--turn-reply-particles", type=int, default=1, help="Shared belief particles per comparison (default: 1)",
     )
@@ -119,7 +130,7 @@ def main() -> None:
     turn_reply_options.add_argument(
         "--turn-reply-third-turn-max-actions", type=int, default=0,
         help="Action limit per branch in the third simulated turn. "
-             "A positive limit enables a third benchmark arm (default: 0)",
+             "A positive limit adds a benchmark arm with the third turn (default: 0)",
     )
     turn_reply_options.add_argument(
         "--turn-reply-third-turn-value-gap", type=float, default=0.15,
@@ -179,6 +190,12 @@ def main() -> None:
         parser.error("leaf value scale options require --mode mcts-vs-raw or mcts-turn-reply")
     if not all(0.0 <= value <= 1.0 for value in (args.leaf_value_scale, args.opponent_leaf_value_scale)):
         parser.error("leaf value scales must be in [0, 1]")
+    if args.belief_action_mode is not None and not paired_search_mode:
+        parser.error("--belief-action-mode requires --mode mcts-vs-raw or mcts-turn-reply")
+    if (args.turn_reply_include_raw or args.turn_reply_value_scale is not None) and not turn_reply_mode:
+        parser.error("raw control and turn-reply value scale options require --mode mcts-turn-reply")
+    if args.turn_reply_value_scale is not None and not 0.0 <= args.turn_reply_value_scale <= 1.0:
+        parser.error("--turn-reply-value-scale must be in [0, 1]")
     if not math.isfinite(args.belief_particle_temperature) or args.belief_particle_temperature < 0:
         parser.error("--belief-particle-temperature must be finite and nonnegative")
     if args.belief_retries < 0 or args.belief_recovery_cycles < 1:
@@ -439,6 +456,7 @@ def main() -> None:
 
             seeds = args.map_seeds or tuple(range(training.seed, training.seed + args.games // 2))
             pool_options["prior_scale"] = 1.0
+            pool_options["belief_action_mode"] = args.belief_action_mode or "strict"
             if turn_reply is None:
                 evaluate = evaluate_mcts_search_gain
             else:
@@ -446,6 +464,10 @@ def main() -> None:
 
                 evaluate = evaluate_mcts_turn_reply
                 pool_options["turn_reply"] = turn_reply
+                pool_options["include_raw"] = args.turn_reply_include_raw
+                pool_options["turn_reply_value_scale"] = (
+                    1.0 if args.turn_reply_value_scale is None else args.turn_reply_value_scale
+                )
             summary = evaluate(
                 model_a, model_b, training, mcts, seeds,
                 leaf_value_scale=args.leaf_value_scale,
@@ -460,6 +482,7 @@ def main() -> None:
                 "belief_particle_temperature": mcts.belief_particle_temperature,
                 "candidate_leaf_value_scale": args.leaf_value_scale,
                 "opponent_leaf_value_scale": args.opponent_leaf_value_scale,
+                "belief_action_mode": pool_options["belief_action_mode"],
                 "max_moves": training.max_moves,
                 "map_type": training.map_type,
                 "map_size": training.map_size,
@@ -467,6 +490,7 @@ def main() -> None:
             }
             if turn_reply is not None:
                 summary["configuration"]["turn_reply"] = asdict(turn_reply)
+                summary["configuration"]["turn_reply_value_scale"] = pool_options["turn_reply_value_scale"]
         else:
             summary = evaluate_matches_pool(
                 model_a, model_b, training, mcts, args.games, prior_scale=1.0,

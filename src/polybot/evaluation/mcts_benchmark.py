@@ -121,11 +121,12 @@ def evaluate_mcts_search_gain(model_a, model_b, training, mcts, map_seeds, **poo
     }
 
 
-def evaluate_mcts_turn_reply(model_a, model_b, training, mcts, map_seeds, *, turn_reply, **pool_options):
+def evaluate_mcts_turn_reply(model_a, model_b, training, mcts, map_seeds, *, turn_reply, include_raw=False, **pool_options):
     """Compare native MCTS and turn-reply variants against a fixed raw opponent.
 
-    With follow-up enabled, terminal gains use the maps where all three arms
-    finish both seats. Scheduled-horizon gains treat a move cap as a draw.
+    Terminal gains use the maps where all requested arms finish both seats.
+    Scheduled-horizon gains treat a move cap as a draw. If the full benchmark
+    is invalid, raw-control comparisons can still report complete pairs of arms.
     """
     if turn_reply is None:
         raise ValueError("the benchmark requires a turn-reply configuration")
@@ -143,9 +144,9 @@ def evaluate_mcts_turn_reply(model_a, model_b, training, mcts, map_seeds, *, tur
     def run_arm(label, **arm_options):
         rows = []
         started = perf_counter()
-        result = evaluate_matches_pool(*args, **dict(
-            options, model_a_label=label, game_callback=rows.append, **arm_options,
-        ))
+        result = evaluate_matches_pool(*args, **{
+            **options, "model_a_label": label, "game_callback": rows.append, **arm_options,
+        })
         elapsed = perf_counter() - started
         report = {**result, "elapsed_seconds": elapsed}
         if result["valid"]:
@@ -161,19 +162,23 @@ def evaluate_mcts_turn_reply(model_a, model_b, training, mcts, map_seeds, *, tur
 
     use_followup = turn_reply.third_turn_max_actions > 0
     reply_config = replace(turn_reply, third_turn_max_actions=0) if use_followup else turn_reply
-    arms = {
-        "baseline": run_arm("baseline MCTS"),
-        "turn_reply": run_arm("MCTS with turn reply", turn_reply=reply_config),
-    }
+    arms = {}
+    if include_raw:
+        arms["raw"] = run_arm("raw baseline", model_a_uses_mcts=False)
+    arms["baseline"] = run_arm("baseline MCTS")
+    arms["turn_reply"] = run_arm("MCTS with turn reply", turn_reply=reply_config)
     if use_followup:
         arms["turn_followup"] = run_arm("MCTS with turn reply and follow-up", turn_reply=turn_reply)
 
-    def compare(baseline_name, candidate_name):
+    def compare(baseline_name, candidate_name, *, require_all_arms=True):
         baseline, baseline_games = arms[baseline_name]
         candidate, candidate_games = arms[candidate_name]
         baseline_seconds = baseline["elapsed_seconds"]
         candidate_seconds = candidate["elapsed_seconds"]
-        common_arms = tuple(arm for name, arm in arms.items() if name not in (baseline_name, candidate_name))
+        common_arms = tuple(
+            arm for name, arm in arms.items()
+            if require_all_arms and name not in (baseline_name, candidate_name)
+        )
         return {
             "overhead_seconds": candidate_seconds - baseline_seconds,
             "elapsed_ratio": candidate_seconds / baseline_seconds if baseline_seconds > 0 else None,
@@ -189,4 +194,8 @@ def evaluate_mcts_turn_reply(model_a, model_b, training, mcts, map_seeds, *, tur
     if use_followup:
         report["turn_followup_vs_baseline"] = compare("baseline", "turn_followup")
         report["turn_followup_vs_turn_reply"] = compare("turn_reply", "turn_followup")
+    if include_raw:
+        for name in arms:
+            if name != "raw":
+                report[f"{name}_vs_raw"] = compare("raw", name, require_all_arms=report["valid"])
     return report

@@ -13,7 +13,7 @@ from hashlib import blake2b
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Callable, Dict, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping, Sequence
 
 import numpy as np
 import torch
@@ -72,6 +72,8 @@ from .self_play_pool_train import (
 )
 from .value_targets import Transition
 
+if TYPE_CHECKING:
+    from ..planning.turn_plan import TurnPlanConfig, TurnPlanPair
 
 GameCallback = Callable[[Mapping[str, Any]], None]
 ActionCallback = Callable[[np.ndarray, Mapping[str, np.ndarray], np.ndarray], None]
@@ -2243,6 +2245,9 @@ def evaluate_matches_pool(
     model_b_label: str = "model B",
     turn_reply: TurnReplyConfig | None = None,
     turn_reply_value_scale: float = 1.0,
+    turn_plan: TurnPlanConfig | None = None,
+    plan_pair_callback: Callable[[Mapping[str, int], TurnPlanPair], None] | None = None,
+    plan_move_callback: Callable[[Mapping[str, int], Mapping[str, np.ndarray], int, int], None] | None = None,
 ) -> Dict[str, Any]:
     """Run deterministic paired evaluation on a supplied or generated map set.
 
@@ -2271,6 +2276,11 @@ def evaluate_matches_pool(
 
     ``turn_reply`` refines close decisions from model A's MCTS at turn starts.
     It uses the same accepted hypotheses and leaves the native visit counts alone.
+
+    ``turn_plan`` compares full turns without native tree expansion. Model A falls
+    back to its public raw policy whenever a simulated plan cannot be followed.
+    Plan callbacks receive the map, seat and move where a pair was collected or
+    the first departure from raw was played. Move packets are borrowed.
     """
     if games < 2 or games % 2:
         raise ValueError("games must be positive and even for paired evaluation")
@@ -2289,6 +2299,10 @@ def evaluate_matches_pool(
         raise ValueError("decision collection requires a raw model B and fixed pairs")
     if turn_reply is not None and (not model_a_uses_mcts or model_b_uses_mcts or replace_failed_pairs):
         raise ValueError("turn-reply evaluation requires MCTS model A, raw model B and fixed pairs")
+    if turn_plan is not None and (not raw_only or replace_failed_pairs):
+        raise ValueError("turn-plan evaluation requires public policy models and fixed pairs")
+    if turn_plan is None and (plan_pair_callback is not None or plan_move_callback is not None):
+        raise ValueError("plan callbacks require turn-plan evaluation")
     if not 0.0 <= turn_reply_value_scale <= 1.0:
         raise ValueError("turn_reply_value_scale must be in [0, 1]")
     fixed_map_seeds = None
@@ -2335,6 +2349,8 @@ def evaluate_matches_pool(
     }
     if turn_reply is not None:
         totals["turn_reply_value_scale"] = turn_reply_value_scale
+    if turn_plan is not None:
+        totals["turn_plan_value_scale"] = turn_plan.value_scale
     scores: list[float] = []
     completed_game_rows: list[Dict[str, Any]] = []
     routing = SearchCounters()
@@ -2354,9 +2370,10 @@ def evaluate_matches_pool(
     # failed paired map.
     used_evaluation_seeds.update(int(seed) for seed in excluded_map_seeds)
     chunk_limit = max(2, int(max_envs) - int(max_envs) % 2)
+    mode_label = "turn plan" if turn_plan is not None else ("raw" if raw_only else "MCTS")
     with tqdm(
         total=games,
-        desc=f"evaluate {'raw' if raw_only else 'MCTS'} {model_a_label} vs {model_b_label}",
+        desc=f"evaluate {mode_label} {model_a_label} vs {model_b_label}",
         unit="game",
         dynamic_ncols=True,
     ) as progress:
@@ -2394,6 +2411,17 @@ def evaluate_matches_pool(
                 reply = MCTSTurnReply(
                     (model_a, model_b), search.device, training, seeds, turn_reply, visible_action_history,
                     value_scale=turn_reply_value_scale,
+                )
+            plan = None
+            if turn_plan is not None:
+                from ..evaluation.turn_plan import TurnPlanArena
+
+                if search._native_actor_submit is None:
+                    raise RuntimeError("turn-plan evaluation requires actor-only PolyEnv from integrations/README.md")
+                plan = TurnPlanArena(
+                    (model_a, model_b), search.device, training, seeds, turn_plan, visible_action_history,
+                    belief_retries=evaluation_belief_retries, belief_temperature=mcts.belief_particle_temperature,
+                    pair_callback=plan_pair_callback, move_callback=plan_move_callback,
                 )
             request = search.reset(seeds, assignments)
             done = np.zeros(count, dtype=bool)
@@ -2548,6 +2576,10 @@ def evaluate_matches_pool(
                     started = perf_counter()
                     reply.refine(request, root, active, action_rows, accepted_worlds[-1])
                     reply.stats["refinement_seconds"] += perf_counter() - started
+                if plan is not None:
+                    started = perf_counter()
+                    plan.refine(request, active, action_rows, indices, moves)
+                    plan.stats["refinement_seconds"] += perf_counter() - started
                 actions = np.full(count, -1, dtype=np.int32)
                 actions[active_rows] = np.asarray(root["action_id"], dtype=np.int32)[
                     active_rows, action_rows[active_rows]
@@ -2583,6 +2615,10 @@ def evaluate_matches_pool(
                     started = perf_counter()
                     reply.advance(request, actions, active)
                     reply.stats["mirror_seconds"] += perf_counter() - started
+                if plan is not None:
+                    started = perf_counter()
+                    plan.advance(request, actions, active)
+                    plan.stats["mirror_seconds"] += perf_counter() - started
                 if raw_only:
                     search.step_public_policy(actions, state_ids, request)
                 else:
@@ -2647,6 +2683,10 @@ def evaluate_matches_pool(
             if reply is not None:
                 for name, value in reply.stats.items():
                     key = f"turn_reply_{name}"
+                    totals[key] = totals.get(key, 0) + value
+            if plan is not None:
+                for name, value in plan.stats.items():
+                    key = f"turn_plan_{name}"
                     totals[key] = totals.get(key, 0) + value
             progress.set_postfix(
                 wins=int(totals["model_a_wins"]),

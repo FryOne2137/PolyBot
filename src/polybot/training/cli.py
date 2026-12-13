@@ -49,6 +49,31 @@ def add_run_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--exist-ok", action="store_true", help="Reuse --project/TYPE/--name instead of incrementing")
 
 
+def add_turn_plan_options(parser: argparse.ArgumentParser) -> None:
+    options = parser.add_argument_group("Selective full-turn planning")
+    options.add_argument("--turn-plan-candidates", type=int, default=4)
+    options.add_argument("--turn-plan-max-actions", type=int, default=32,
+                         help="Per-branch action cap across the plan and the reply")
+    options.add_argument("--turn-plan-confirm-particles", type=int, default=2,
+                         help="Extra distinct hypotheses to confirm a plan against raw")
+    options.add_argument("--turn-plan-min-gain", type=float, default=0.05)
+    options.add_argument("--turn-plan-temperature", type=float, default=0.7)
+    options.add_argument("--turn-plan-turn-interval", type=int, default=3)
+    options.add_argument("--turn-plan-value-scale", type=float, default=0.25)
+    options.add_argument("--turn-plan-tactical-only", action=argparse.BooleanOptionalAction, default=True)
+
+
+def turn_plan_config_from_args(args: argparse.Namespace):
+    from ..planning.turn_plan import TurnPlanConfig
+
+    return TurnPlanConfig(
+        candidates=args.turn_plan_candidates, max_actions=args.turn_plan_max_actions,
+        confirm_particles=args.turn_plan_confirm_particles, min_gain=args.turn_plan_min_gain,
+        temperature=args.turn_plan_temperature, turn_interval=args.turn_plan_turn_interval,
+        value_scale=args.turn_plan_value_scale, tactical_only=args.turn_plan_tactical_only,
+    )
+
+
 def training_run_from_args(args: argparse.Namespace, stage: str) -> TrainingRun:
     return TrainingRun.create(
         args.project,

@@ -1,0 +1,142 @@
+from copy import deepcopy
+from dataclasses import replace
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from polybot.planning.turn_plan import TurnPlanConfig, TurnPlanSearch, public_signature
+
+
+class _World:
+    """Two own actions and one reply, with the second own action deciding value."""
+
+    def __init__(self, changed_observation=False):
+        self.trace = []
+        self.changed_observation = changed_observation
+
+    def clone(self):
+        return deepcopy(self)
+
+    def current_player(self):
+        return int(len(self.trace) == 2)
+
+    def legal_action_ids_fast(self):
+        return np.asarray([10, 20], dtype=np.int32)
+
+    def model_request_numpy(self):
+        tiles = np.zeros((4, 24), dtype=np.int32)
+        if self.changed_observation and self.trace:
+            tiles[0, 0] = 1
+        return {
+            "map_tokens": tiles,
+            "obs": {"current_player": self.current_player(), "map_size": 2, "turn": 1},
+            "actions": {
+                "action_id": self.legal_action_ids_fast(),
+                "type_id": np.asarray([0, 0]),
+            },
+        }
+
+    def step_fast(self, action):
+        self.trace.append(action)
+        return True, False, 0, -1, {}
+
+    def value(self):
+        return 0.6 if self.trace[1:2] == [20] else -0.6
+
+
+def _planner(monkeypatch, *, confirmation_changes=False, max_actions=3):
+    search = TurnPlanSearch(
+        object(), object(), torch.device("cpu"),
+        TurnPlanConfig(candidates=3, confirm_particles=1, max_actions=max_actions, tactical_only=False),
+        visible_action_history=0,
+    )
+
+    def hypotheses(_env, _packet, _tensors, _logits, _player, _seed, metrics):
+        metrics["accepted_particles"] += 1
+        yield np.array([0]), _World()
+        metrics["accepted_particles"] += 1
+        yield np.array([confirmation_changes]), _World(confirmation_changes)
+
+    def forward(_model, worlds, **_kwargs):
+        output = SimpleNamespace(
+            policy_logits=torch.tensor([[2.0, 0.0] for _ in worlds]),
+            value=torch.tensor([world.value() for world in worlds]),
+            state=torch.tensor([[world.value()] for world in worlds]),
+            belief_logits=[],
+        )
+        return [world.model_request_numpy() for world in worlds], None, output
+
+    monkeypatch.setattr(search, "_hypotheses", hypotheses)
+    monkeypatch.setattr(search, "_world", lambda _env, tokens, *_args: _World(bool(tokens[0])))
+    monkeypatch.setattr(search, "_forward", forward)
+    monkeypatch.setattr(search, "_sample", lambda *_args: 1)
+    return search
+
+
+def test_full_turn_can_improve_the_raw_plan_after_the_same_first_move(monkeypatch):
+    root = _World()
+    search = _planner(monkeypatch)
+    decision = search.decide(root, raw_action=10, seed=7, capture_pair=True)
+    assert decision.reason == "plan_selected"
+    assert decision.actions == (10, 20)
+    assert len(decision.observations) == 2
+    assert decision.observations[0] == public_signature(root.model_request_numpy())
+    assert decision.metrics["compared_particles"] == 2
+    assert decision.metrics["simulated_actions"] == 15
+    assert decision.pair is not None
+    assert np.allclose(decision.pair.raw.features, [-0.6])
+    assert np.allclose(decision.pair.alternative.features, [0.6])
+    assert decision.pair.alternative.make_world().trace == [10, 20, 10]
+    assert root.trace == []
+
+
+def test_confirmation_falls_back_to_greedy_after_new_observation(monkeypatch):
+    search = _planner(monkeypatch, confirmation_changes=True)
+    decision = search.decide(_World(), raw_action=10, seed=7, capture_pair=True)
+    assert decision.reason == "confirmation_rejected"
+    assert decision.actions == ()
+    assert decision.pair is not None
+
+
+def test_tied_hypothesis_can_confirm_with_gain_on_a_separate_world(monkeypatch):
+    search = _planner(monkeypatch)
+    search.config = replace(search.config, confirm_particles=2)
+
+    def hypotheses(*args):
+        for index in range(3):
+            yield np.array([index]), _World(index == 1)
+
+    monkeypatch.setattr(search, "_hypotheses", hypotheses)
+    monkeypatch.setattr(search, "_world", lambda _env, tokens, *_args: _World(tokens[0] == 1))
+    decision = search.decide(_World(), raw_action=10, seed=7)
+    assert decision.reason == "plan_selected"
+    assert decision.metrics["compared_particles"] == 3
+
+
+def test_budget_cutoff_does_not_score_unfinished_reply(monkeypatch):
+    search = _planner(monkeypatch, max_actions=2)
+    decision = search.decide(_World(), raw_action=10, seed=7, capture_pair=True)
+    assert decision.reason == "no_comparable_plan"
+    assert decision.pair is None
+    assert decision.metrics["unfinished_branches"] == 3
+    assert decision.metrics["simulated_actions"] == 6
+
+
+def test_public_signature_guards_observations_and_legal_actions():
+    before = _World().model_request_numpy()
+    after = deepcopy(before)
+    after["map_tokens"][0, 6] = 54
+    assert public_signature(before) == public_signature(after)
+    after["map_tokens"][0, 0] = 1
+    assert public_signature(before) != public_signature(after)
+    after = deepcopy(before)
+    after["actions"]["action_id"][0] = 8
+    assert public_signature(before) != public_signature(after)
+
+
+@pytest.mark.parametrize("scale", [-0.1, float("nan")])
+def test_turn_plan_rejects_invalid_value_scale(scale):
+    with pytest.raises(ValueError, match="value scale"):
+        TurnPlanConfig(value_scale=scale)

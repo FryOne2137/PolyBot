@@ -16,7 +16,10 @@ from polybot.config import MCTSConfig
 from polybot.evaluation.matches import evaluate_direct_matches, evaluate_matches
 from polybot.infrastructure.device import select_device
 from polybot.infrastructure.model_io import load_model
-from polybot.training.cli import add_environment_options, print_summary, training_config_from_args
+from polybot.training.cli import (
+    add_environment_options, add_turn_plan_options, print_summary,
+    training_config_from_args, turn_plan_config_from_args,
+)
 from polybot.training.routed_self_play_pool import evaluate_matches_pool
 from polybot.training.run_artifacts import _jsonable
 
@@ -39,7 +42,7 @@ def main() -> None:
     parser.add_argument(
         "--mode",
         choices=(
-            "mcts", "flat", "mcts-vs-raw", "mcts-turn-reply", "mcts-diagnostics",
+            "mcts", "flat", "mcts-vs-raw", "mcts-turn-reply", "turn-plan", "mcts-diagnostics",
             "mcts-value-ablation", "mcts-value-diagnostics", "mcts-first-divergence", "mcts-value-matrix",
             "mcts-branch-agreement", "mcts-value-regression", "mcts-value-disagreements",
         ),
@@ -49,7 +52,7 @@ def main() -> None:
     parser.add_argument("--games", type=int, default=10, help="Game count outside mcts-value-matrix")
     parser.add_argument(
         "--map-seeds", type=_map_seed_group,
-        help="Distinct maps for mcts-vs-raw or mcts-turn-reply, played in both seats",
+        help="Distinct maps for paired search benchmarks, played in both seats",
     )
     parser.add_argument("--json-out", type=Path, help="Also write the evaluation report as JSON")
     parser.add_argument(
@@ -88,7 +91,7 @@ def main() -> None:
     parser.add_argument("--particles", type=int, default=2)
     parser.add_argument(
         "--belief-particle-temperature", type=float,
-        help="Belief sampling temperature (default: 0.15 for mcts-turn-reply, 0 otherwise)",
+        help="Belief sampling temperature (default: 0.15 for turn planning, 0 otherwise)",
     )
     parser.add_argument(
         "--leaf-value-scale", type=float, default=1.0, help="Candidate leaf value scale in paired search benchmarks",
@@ -140,6 +143,7 @@ def main() -> None:
         "--turn-reply-third-turn-min-interval", type=int, default=6,
         help="Minimum number of candidate turns between third-turn attempts (default: 6)",
     )
+    add_turn_plan_options(parser)
     parser.add_argument("--inference-batch-size", type=int, default=32)
     parser.add_argument(
         "--mcts-threads", type=int,
@@ -172,10 +176,11 @@ def main() -> None:
     )
     args = parser.parse_args()
     turn_reply_mode = args.mode == "mcts-turn-reply"
-    paired_search_mode = turn_reply_mode or args.mode == "mcts-vs-raw"
+    turn_plan_mode = args.mode == "turn-plan"
+    paired_search_mode = turn_reply_mode or turn_plan_mode or args.mode == "mcts-vs-raw"
     if args.belief_particle_temperature is None:
-        args.belief_particle_temperature = 0.15 if turn_reply_mode else 0.0
-    if args.require_native_actor_search or turn_reply_mode:
+        args.belief_particle_temperature = 0.15 if (turn_reply_mode or turn_plan_mode) else 0.0
+    if args.require_native_actor_search or turn_reply_mode or turn_plan_mode:
         from PolyEnv import SelfPlayPool
 
         if not all(hasattr(SelfPlayPool, name) for name in (
@@ -183,15 +188,15 @@ def main() -> None:
         )):
             parser.error("install the patched PolyEnv described in integrations/README.md")
     if args.map_seeds is not None and not paired_search_mode:
-        parser.error("--map-seeds requires --mode mcts-vs-raw or mcts-turn-reply")
+        parser.error("--map-seeds requires --mode mcts-vs-raw, mcts-turn-reply or turn-plan")
     if args.map_seeds and len(set(args.map_seeds)) != len(args.map_seeds):
         parser.error("--map-seeds must be distinct")
     if not paired_search_mode and (args.leaf_value_scale, args.opponent_leaf_value_scale) != (1.0, 1.0):
-        parser.error("leaf value scale options require --mode mcts-vs-raw or mcts-turn-reply")
+        parser.error("leaf value scale options require a paired search benchmark")
     if not all(0.0 <= value <= 1.0 for value in (args.leaf_value_scale, args.opponent_leaf_value_scale)):
         parser.error("leaf value scales must be in [0, 1]")
     if args.belief_action_mode is not None and not paired_search_mode:
-        parser.error("--belief-action-mode requires --mode mcts-vs-raw or mcts-turn-reply")
+        parser.error("--belief-action-mode requires a paired search benchmark")
     if (args.turn_reply_include_raw or args.turn_reply_value_scale is not None) and not turn_reply_mode:
         parser.error("raw control and turn-reply value scale options require --mode mcts-turn-reply")
     if args.turn_reply_value_scale is not None and not 0.0 <= args.turn_reply_value_scale <= 1.0:
@@ -207,6 +212,12 @@ def main() -> None:
     diagnostic_modes = {"mcts-diagnostics", "mcts-value-diagnostics"}
     if args.mode != "mcts" and args.model_b is None:
         parser.error(f"--mode {args.mode} requires --model-b")
+    turn_plan = None
+    if turn_plan_mode:
+        try:
+            turn_plan = turn_plan_config_from_args(args)
+        except ValueError as error:
+            parser.error(str(error))
     turn_reply = None
     if turn_reply_mode:
         from polybot.planning.turn_reply import TurnReplyConfig
@@ -457,7 +468,12 @@ def main() -> None:
             seeds = args.map_seeds or tuple(range(training.seed, training.seed + args.games // 2))
             pool_options["prior_scale"] = 1.0
             pool_options["belief_action_mode"] = args.belief_action_mode or "strict"
-            if turn_reply is None:
+            if turn_plan is not None:
+                from polybot.evaluation.mcts_benchmark import evaluate_turn_plan_benchmark
+
+                evaluate = evaluate_turn_plan_benchmark
+                pool_options["turn_plan"] = turn_plan
+            elif turn_reply is None:
                 evaluate = evaluate_mcts_search_gain
             else:
                 from polybot.evaluation.mcts_benchmark import evaluate_mcts_turn_reply
@@ -491,6 +507,9 @@ def main() -> None:
             if turn_reply is not None:
                 summary["configuration"]["turn_reply"] = asdict(turn_reply)
                 summary["configuration"]["turn_reply_value_scale"] = pool_options["turn_reply_value_scale"]
+            if turn_plan is not None:
+                summary["configuration"]["turn_plan"] = asdict(turn_plan)
+                summary["configuration"]["turn_plan_belief_action_mode"] = "strict"
         else:
             summary = evaluate_matches_pool(
                 model_a, model_b, training, mcts, args.games, prior_scale=1.0,

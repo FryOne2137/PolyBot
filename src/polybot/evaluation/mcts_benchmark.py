@@ -121,6 +121,66 @@ def evaluate_mcts_search_gain(model_a, model_b, training, mcts, map_seeds, **poo
     }
 
 
+def run_paired_pool_arm(model_a, model_b, training, mcts, map_seeds, **pool_options):
+    """Run one frozen arena arm and retain its paired, game-level outcomes."""
+    schedule = _map_schedule(map_seeds)
+    paired_seeds = tuple(seed for seed in schedule for _ in range(2))
+    rows = []
+    started = perf_counter()
+    result = evaluate_matches_pool(
+        model_a, model_b, training, mcts, len(paired_seeds), **{
+            **pool_options,
+            "model_b_uses_mcts": False,
+            "map_seeds": paired_seeds,
+            "replace_failed_pairs": False,
+            "game_callback": rows.append,
+        },
+    )
+    report = {**result, "elapsed_seconds": perf_counter() - started}
+    if result["valid"]:
+        terminal_scores = [game["score_a"] for game in rows if not game["truncated"]]
+        report.update(
+            terminal_games=len(terminal_scores),
+            terminal_wins=terminal_scores.count(1.0),
+            terminal_draws=terminal_scores.count(0.5),
+            terminal_losses=terminal_scores.count(0.0),
+            truncated_games=len(rows) - len(terminal_scores),
+        )
+    return report, rows
+
+
+def evaluate_turn_plan_benchmark(model_a, model_b, training, mcts, map_seeds, *, turn_plan, **pool_options):
+    """Compare raw, native MCTS and the full-turn planner on the same pair schedule."""
+    schedule = _map_schedule(map_seeds)
+    args = (model_a, model_b, training, mcts, schedule)
+    arms = {}
+    label = pool_options.get("model_a_label", "model A")
+    for name, mode in (("raw", "raw"), ("mcts", "native MCTS"), ("turn_plan", "turn plan")):
+        options = {
+            **pool_options,
+            "model_a_uses_mcts": name == "mcts",
+            "model_a_label": f"{label} ({mode})",
+        }
+        if name == "turn_plan":
+            options["turn_plan"] = turn_plan
+        arms[name] = run_paired_pool_arm(*args, **options)
+
+    report = {name: result for name, (result, _) in arms.items()}
+    for baseline_name, candidate_name in (("raw", "mcts"), ("raw", "turn_plan"), ("mcts", "turn_plan")):
+        baseline, baseline_games = arms[baseline_name]
+        candidate, candidate_games = arms[candidate_name]
+        baseline_seconds = baseline["elapsed_seconds"]
+        report[f"{candidate_name}_vs_{baseline_name}"] = {
+            **paired_search_gain(
+                schedule, baseline, candidate, baseline_games, candidate_games,
+                baseline_name=baseline_name, candidate_name=candidate_name,
+            ),
+            "overhead_seconds": candidate["elapsed_seconds"] - baseline_seconds,
+            "elapsed_ratio": candidate["elapsed_seconds"] / baseline_seconds if baseline_seconds else None,
+        }
+    return report
+
+
 def evaluate_mcts_turn_reply(model_a, model_b, training, mcts, map_seeds, *, turn_reply, include_raw=False, **pool_options):
     """Compare native MCTS and turn-reply variants against a fixed raw opponent.
 
@@ -131,34 +191,11 @@ def evaluate_mcts_turn_reply(model_a, model_b, training, mcts, map_seeds, *, tur
     if turn_reply is None:
         raise ValueError("the benchmark requires a turn-reply configuration")
     schedule = _map_schedule(map_seeds)
-    paired_seeds = tuple(seed for seed in schedule for _ in range(2))
-    args = (model_a, model_b, training, mcts, len(paired_seeds))
-    options = dict(
-        pool_options,
-        model_a_uses_mcts=True,
-        model_b_uses_mcts=False,
-        map_seeds=paired_seeds,
-        replace_failed_pairs=False,
-    )
+    args = (model_a, model_b, training, mcts, schedule)
+    options = {**pool_options, "model_a_uses_mcts": True}
 
     def run_arm(label, **arm_options):
-        rows = []
-        started = perf_counter()
-        result = evaluate_matches_pool(*args, **{
-            **options, "model_a_label": label, "game_callback": rows.append, **arm_options,
-        })
-        elapsed = perf_counter() - started
-        report = {**result, "elapsed_seconds": elapsed}
-        if result["valid"]:
-            terminal_scores = [game["score_a"] for game in rows if not game["truncated"]]
-            report.update(
-                terminal_games=len(terminal_scores),
-                terminal_wins=terminal_scores.count(1.0),
-                terminal_draws=terminal_scores.count(0.5),
-                terminal_losses=terminal_scores.count(0.0),
-                truncated_games=len(rows) - len(terminal_scores),
-            )
-        return report, rows
+        return run_paired_pool_arm(*args, **{**options, "model_a_label": label, **arm_options})
 
     use_followup = turn_reply.third_turn_max_actions > 0
     reply_config = replace(turn_reply, third_turn_max_actions=0) if use_followup else turn_reply

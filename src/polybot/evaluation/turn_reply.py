@@ -13,14 +13,51 @@ from ..training.routed_self_play_pool import evaluate_matches_pool
 from .matches import _new_env
 
 
-class MCTSTurnReply:
+class PublicGameMirrors:
+    """Lazily replay the actions taken by the native arena in scalar games."""
+
+    def __init__(self, training, seeds, history):
+        self.training = training
+        self.seeds = np.asarray(seeds, dtype=np.uint32).copy()
+        self.history = history
+        self.sources = {}
+        self.prefixes = [[] for _ in seeds]
+
+    def _source(self, row):
+        if row not in self.sources:
+            env = _new_env(int(self.seeds[row]), self.training, visible_action_history=self.history)
+            for action in self.prefixes[row]:
+                valid, done, *_ = env.step_fast(action)
+                if not valid or done:
+                    env = None
+                    break
+            self.sources[row] = env
+            self.prefixes[row].clear()
+        return self.sources[row]
+
+    def _advance_mirrors(self, actions, active):
+        for row in np.flatnonzero(active):
+            action = int(actions[row])
+            if row not in self.sources:
+                self.prefixes[row].append(action)
+            elif self.sources[row] is not None:
+                valid, *_ = self.sources[row].step_fast(action)
+                if not valid:
+                    self.sources[row] = None
+
+    def _reset_mirrors(self, rows, seeds):
+        self.seeds[rows] = seeds
+        for row in rows:
+            self.sources.pop(row, None)
+            self.prefixes[row].clear()
+
+
+class MCTSTurnReply(PublicGameMirrors):
     """Refine close MCTS decisions using the hypotheses already used by the tree."""
 
     def __init__(self, models, device, training, seeds, config, history, *, value_scale=1.0, opponent_agents=None):
-        self.training = training
-        self.seeds = np.asarray(seeds, dtype=np.uint32).copy()
+        super().__init__(training, seeds, history)
         self.config = config
-        self.history = history
         if not 0 <= value_scale <= 1:
             raise ValueError("turn-reply value scale must be in [0, 1]")
         self.value_scale = value_scale
@@ -34,8 +71,6 @@ class MCTSTurnReply:
             models[0], models[1], device, candidates=2, particles=config.particles, visible_action_history=history,
             max_rollout_actions=config.max_rollout_actions, belief_retries=0, belief_temperature=0.0,
         )
-        self.sources = {}
-        self.prefixes = [[] for _ in seeds]
         self.previous_players = np.full(len(seeds), -1, dtype=np.int32)
         self.turns_seen = np.zeros(len(seeds), dtype=np.int32)
         self.next_reply_turn = np.ones(len(seeds), dtype=np.int32)
@@ -54,40 +89,18 @@ class MCTSTurnReply:
                 "third_turn_seconds",
             ), 0.0))
 
-    def _source(self, row):
-        if row not in self.sources:
-            env = _new_env(int(self.seeds[row]), self.training, visible_action_history=self.history)
-            for action in self.prefixes[row]:
-                valid, done, *_ = env.step_fast(action)
-                if not valid or done:
-                    env = None
-                    break
-            self.sources[row] = env
-            self.prefixes[row].clear()
-        return self.sources[row]
-
     def advance(self, request, actions, active):
         """Keep a lazy source mirror by stepping only actions actually played."""
         self.previous_players[active] = request["to_play"][active]
-        for row in np.flatnonzero(active):
-            action = int(actions[row])
-            if row not in self.sources:
-                self.prefixes[row].append(action)
-            elif self.sources[row] is not None:
-                valid, *_ = self.sources[row].step_fast(action)
-                if not valid:
-                    self.sources[row] = None
+        self._advance_mirrors(actions, active)
 
     def reset_slots(self, rows, seeds):
         """Discard mirrors and turn clocks before the slots start new games."""
-        self.seeds[rows] = seeds
+        self._reset_mirrors(rows, seeds)
         self.previous_players[rows] = -1
         self.turns_seen[rows] = 0
         self.next_reply_turn[rows] = 1
         self.next_third_turn[rows] = 1
-        for row in rows:
-            self.sources.pop(row, None)
-            self.prefixes[row].clear()
 
     def refine(self, request, root, active, selected, particles, *, eligible=None, action_support=None):
         players = np.asarray(request["to_play"])

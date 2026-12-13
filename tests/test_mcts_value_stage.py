@@ -136,6 +136,83 @@ def test_head_only_stage_resumes_replay_and_rejects_regression(tmp_path, monkeyp
         assert not evaluations[2] & (evaluations[0] | evaluations[1])
 
 
+@pytest.mark.parametrize("leaf_count, map_count, selection_reason", [
+    (8, 2, "native_leaf_selection"),
+    (7, 2, "insufficient_leaf_positions"),
+    (8, 1, "insufficient_leaf_maps"),
+])
+def test_native_leaf_selection_requires_enough_held_out_labels(tmp_path, monkeypatch, leaf_count, map_count, selection_reason):
+    config = _config()
+    candidate, opponent = PolicyValueBeliefNet(config), PolicyValueBeliefNet(config)
+    old_head = deepcopy(candidate.value_head.state_dict())
+    settings = replace(_settings(tmp_path), leaf_selection_roots=6)
+    seed_groups, probe_options, calls = {}, {}, []
+
+    def collect(model, opponent, training, mcts, games, *, source, excluded_map_seeds, label,
+                position_callback=None, **options):
+        seeds = list(range(training.seed, training.seed + games // 2))
+        group = "selection" if label == "MCTS value selection" else "training"
+        seed_groups[group] = set(seeds)
+        rows = [EncodedValuePosition(np.zeros(config.d_model, dtype=np.float32), 1, 1.0, (seed, side), phase)
+                for seed in seeds for side in (0, 1) for phase in VALUE_PHASES]
+        for row in rows:
+            position_callback(row, SimpleNamespace(seed=row.game_key[0]), (1, 2))
+        return rows, {"attempted_map_seeds": seeds, "map_seeds": seeds, "terminal_games": games,
+                      "valid": True, "source": source, "positions": len(rows)}
+
+    def probe(_candidate, _opponent, _training, _mcts, positions, *, label=None, **options):
+        group = "selection" if label else "training"
+        assert len(positions) == (settings.leaf_selection_roots if label else settings.leaf_roots)
+        seeds = sorted({position.seed for _, position, _ in positions})
+        assert set(seeds) <= seed_groups[group]
+        probe_options[group] = options
+        if not label:
+            return [], {"positions": 0}
+        assert len(seeds) >= map_count
+        features = positions[0][0].features
+        rows = [EncodedValuePosition(features, 1, 0.5, (seeds[index % map_count], 0, index, 1), "opening")
+                for index in range(leaf_count)]
+        return rows, {"positions": leaf_count}
+
+    def fit(model, training, rows, validation, settings, *, validation_source, **kwargs):
+        calls.append("fit")
+        assert validation_source == "mcts_value_native_leaf_holdout"
+        assert {row.game_key[0] for row in rows}.isdisjoint(seed_groups["selection"])
+        assert {row.game_key[0] for row in validation} == seed_groups["selection"]
+        assert len(validation) == leaf_count
+        with torch.no_grad():
+            next(model.value_head.parameters()).add_(1)
+        return {"kept": True, "updates": 1, "reason": "validation_improved"}
+
+    def arena(model, opponent, training, mcts, seeds, **options):
+        calls.append("arena")
+        assert set(seeds).isdisjoint(seed_groups["training"] | seed_groups["selection"])
+        return {"accepted": False, "reason": "gameplay_regression"}
+
+    monkeypatch.setattr(stage, "collect_value_replay_games", collect)
+    monkeypatch.setattr(stage, "collect_mcts_leaf_value_positions", probe)
+    monkeypatch.setattr(stage, "fit_value_head", fit)
+    monkeypatch.setattr(stage, "evaluate_gameplay_value_stage", arena)
+
+    report = stage.run_mcts_value_stage(
+        candidate, opponent, config, TrainingConfig(device="cpu", seed=1001), MCTSConfig(), settings,
+        evaluation_seed=2001, league_evaluation_maps={55}, league_training_maps={56},
+        checkpoint_dir=tmp_path, checkpoint_prefix="flat", opponent_value_scale=1.0, num_envs=2, num_threads=1,
+        visible_action_history=0, max_pending_leaves=1, belief_retries=0, belief_recovery_cycles=1,
+        run=TrainingRun.create(tmp_path, "runs"),
+    )
+    assert probe_options["selection"] == probe_options["training"]
+    assert seed_groups["training"].isdisjoint(seed_groups["selection"])
+    assert seed_groups["selection"].issubset(report["reserved_map_seeds"])
+    assert report["leaf_selection"]["reason"] == selection_reason
+    passed_selection = selection_reason == "native_leaf_selection"
+    assert calls == (["fit", "arena"] if passed_selection else [])
+    assert report["reason"] == ("gameplay_regression" if passed_selection else "insufficient_native_leaf_selection")
+    assert not report["accepted"] and report["checkpoint"] is None
+    for key, state in candidate.value_head.state_dict().items():
+        torch.testing.assert_close(state, old_head[key], rtol=0, atol=0)
+
+
 @pytest.fixture
 def value_league(tmp_path, monkeypatch):
     config = _config()

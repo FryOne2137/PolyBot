@@ -775,6 +775,10 @@ def main(*, fixed_training_stage: str | None = None) -> None:
     value_stage.add_argument("--mcts-value-positions-per-game", type=int, default=12)
     value_stage.add_argument("--mcts-value-leaf-roots", type=int, default=12)
     value_stage.add_argument("--mcts-value-leaf-repeats", type=int, default=3)
+    value_stage.add_argument(
+        "--mcts-value-leaf-selection-roots", type=int, default=0,
+        help="Probe this many separate held-out raw roots to select the head on actual native MCTS leaves.",
+    )
     value_stage.add_argument("--mcts-value-replay-capacity", type=int, default=16_384)
     value_stage.add_argument("--mcts-value-updates", type=int, default=96)
     value_stage.add_argument("--mcts-value-batch-size", type=int, default=64)
@@ -988,6 +992,8 @@ def main(*, fixed_training_stage: str | None = None) -> None:
             parser.error("install the patched PolyEnv described in integrations/README.md")
 
     mcts_value_stage = None
+    if args.mcts_value_leaf_selection_roots and not (args.mcts_value_training or args.mcts_value_only):
+        parser.error("--mcts-value-leaf-selection-roots requires MCTS value training")
     if args.mcts_value_training or args.mcts_value_only:
         if args.training_stage != "mcts":
             parser.error("MCTS value training is available only in the MCTS training stage")
@@ -1013,6 +1019,7 @@ def main(*, fixed_training_stage: str | None = None) -> None:
                 benchmark_scale=args.mcts_value_benchmark_scale,
                 minimum_arena_maps=args.mcts_value_minimum_arena_maps,
                 minimum_gain=args.mcts_value_minimum_gain,
+                leaf_selection_roots=args.mcts_value_leaf_selection_roots,
             )
         except ValueError as error:
             parser.error(str(error))

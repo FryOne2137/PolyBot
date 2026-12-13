@@ -36,7 +36,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     add_environment_options(parser)
     add_run_options(parser)
-    add_turn_plan_options(parser)
+    add_turn_plan_options(parser, third_turn=True)
     add_turn_plan_diagnostic_options(parser)
     parser.add_argument("--model-in", type=Path, required=True)
     parser.add_argument("--opponent", type=Path, required=True, help="Frozen raw opponent for the paired arenas")
@@ -51,6 +51,8 @@ def main() -> None:
     parser.add_argument("--minimum-arena-maps", type=int, default=8)
     parser.add_argument("--turn-plan-diagnostic-maps", type=int, default=4,
                         help="Number of additional paired maps for the enabled post-round diagnostic")
+    parser.add_argument("--native-mcts-transfer-maps", type=int, default=0,
+                        help="Fresh paired maps for an MCTS@32 test of an admitted value head (0 disables)")
     parser.add_argument("--minimum-gain", type=float, default=0.02)
     parser.add_argument("--pairs-per-game", type=int, default=3)
     parser.add_argument("--rollout-repeats", type=int, default=3)
@@ -93,6 +95,7 @@ def main() -> None:
             rollout_temperature=args.rollout_temperature, minimum_informative_pairs=args.minimum_informative_pairs,
             policy_updates=args.policy_updates,
             diagnostic_maps=args.turn_plan_diagnostic_maps if diagnostics is not None else 0,
+            native_transfer_maps=args.native_mcts_transfer_maps,
         )
         value_settings = FlatImprovements(
             value_updates=args.value_updates, value_batch_size=args.value_batch_size,
@@ -137,13 +140,22 @@ def main() -> None:
             "policy_accepted": report["policy_accepted"], "incumbent": str(checkpoint),
             "summary": str(child.directory / "summary.json"),
         }
+        if plan.third_turn_max_actions:
+            summary.update(followup_replay_pairs=report["followup_replay_pairs"],
+                           followup_selection_pairs=report["followup_selection_pairs"],
+                           followup_train_informative_pairs=fit["train_informative_pairs"],
+                           followup_selection_informative_pairs=fit["selection_informative_pairs"])
+        if "native_value_transfer" in report:
+            transfer = report["native_value_transfer"]
+            summary["native_value_transfer"] = {key: transfer[key] for key in ("accepted", "reason")}
         if diagnostics is not None:
             maps = report["maps"]["diagnostics"]
             try:
                 with isolated_rng():
                     audit = evaluate_turn_plan_diagnostics(
                         model, opponent, replace(round_training, seed=maps[0]), mcts, maps,
-                        turn_plan=replace(plan, third_turn_max_actions=16), diagnostics=diagnostics, **pool_options,
+                        turn_plan=plan if plan.third_turn_max_actions else replace(plan, third_turn_max_actions=16),
+                        diagnostics=diagnostics, **pool_options,
                     )
             except (RuntimeError, ValueError) as error:
                 report["turn_plan_diagnostics"] = {
@@ -164,7 +176,11 @@ def main() -> None:
         child.finish(report, plots=False)
         rounds.append(summary)
         run.event("turn_plan_round", **summary)
-        print(f"turn plan round {index}/{args.rounds} | pairs={report['replay_pairs']} | "
+        followups = ""
+        if plan.third_turn_max_actions:
+            followups = (f" | followup_pairs={report['followup_replay_pairs']} | "
+                         f"followup_informative={fit['train_informative_pairs']}/{fit['selection_informative_pairs']}")
+        print(f"turn plan round {index}/{args.rounds} | pairs={report['replay_pairs']}{followups} | "
               f"value_accepted={int(report['value_accepted'])} | policy_accepted={int(report['policy_accepted'])}", flush=True)
     result = {"rounds": rounds, "incumbent": str(checkpoint), "run_dir": str(run.directory)}
     run.finish(result, plots=False)

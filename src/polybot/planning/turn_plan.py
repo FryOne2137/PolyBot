@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import blake2b
 from math import isfinite
 from typing import Any, Callable
@@ -66,6 +66,7 @@ class TurnPlanPair:
     alternative: TurnPlanLeaf
     player: int
     turn: int
+    followup: TurnPlanPair | None = None
 
 
 PlanScores = tuple[float | None, float | None]
@@ -414,11 +415,12 @@ class TurnPlanSearch(TurnReplySearch):
 
         return TurnPlanPair(leaf(raw), leaf(alternative), player, int(packet["obs"].get("turn", 0)))
 
-    def _third_turn_scores(self, raw, alternative, player, source_events, metrics, *, max_actions, pair=None):
+    def _third_turn_scores(self, raw, alternative, player, source_events, metrics, *, max_actions,
+                           pair=None, capture_followup=False):
         branches = raw, alternative
         active = [index for index, branch in enumerate(branches) if branch.terminal is None]
         if not active:
-            return None
+            return None, None
         worlds = [branch.world for branch in branches]
         if pair is not None:
             # Captured training leaves must remain at the end of the reply.
@@ -434,20 +436,41 @@ class TurnPlanSearch(TurnReplySearch):
             worlds, root_players, events, first_actions,
             np.asarray([raw.score, alternative.score]), max_actions=max_actions,
             value_scale=self.config.value_scale,
+            capture_leaves=capture_followup and pair is not None and len(active) == 2,
         )
         metrics["third_turn_attempts"] += 1
         metrics["third_turn_simulated_actions"] += result.simulated_actions
         metrics["simulated_actions"] += result.simulated_actions
         metrics["inference_rows"] += inference_rows + result.inference_rows
-        if not np.isfinite(result.scores).all():
-            metrics["third_turn_incomplete_pairs"] += 1
-        else:
+        complete = np.isfinite(result.scores).all()
+        if complete:
             metrics["third_turn_complete_pairs"] += 1
+        else:
+            metrics["third_turn_incomplete_pairs"] += 1
+        followup = None
+        leaves = result.followup_leaves
+        if complete and leaves is not None and all(leaf is not None for leaf in leaves):
+            def at_handoff(world, before, leaf):
+                def make_world():
+                    rebuilt = before.make_world()
+                    for action in leaf.actions:
+                        _step_world(rebuilt, action)
+                    return rebuilt
+
+                return TurnPlanLeaf(
+                    world, leaf.features, None, before.source_events, make_world,
+                    before.actions_taken + len(leaf.actions),
+                )
+
+            followup = TurnPlanPair(
+                at_handoff(worlds[0], pair.raw, leaves[0]), at_handoff(worlds[1], pair.alternative, leaves[1]),
+                player, pair.turn,
+            )
         raw_score, alternative_score = result.scores[0]
         return (
             float(raw_score) if np.isfinite(raw_score) else None,
             float(alternative_score) if np.isfinite(alternative_score) else None,
-        )
+        ), followup
 
     @torch.inference_mode()
     def decide(self, env, *, raw_action: int, seed: int, capture_pair: bool = False,
@@ -497,10 +520,12 @@ class TurnPlanSearch(TurnReplySearch):
         pair = saved if capture_pair else None
         third_scores = None
         if run_third:
-            third_scores = self._third_turn_scores(
+            third_scores, followup = self._third_turn_scores(
                 raw, finalist, player, source_events, metrics, max_actions=self.config.third_turn_max_actions,
-                pair=saved,
+                pair=saved, capture_followup=capture_pair,
             )
+            if followup is not None:
+                saved = pair = replace(pair, followup=followup)
         third_gain = _plan_gain(third_scores)
         confirmations = []
 
@@ -514,7 +539,7 @@ class TurnPlanSearch(TurnReplySearch):
                 shadow = bool(not run_third and diagnostic_third_turn_max_actions)
                 initial_scores = third_scores
                 if shadow:
-                    initial_scores = self._third_turn_scores(
+                    initial_scores, _ = self._third_turn_scores(
                         raw, finalist, player, source_events, Counter(), max_actions=diagnostic_third_turn_max_actions,
                         pair=saved,
                     )
@@ -552,7 +577,7 @@ class TurnPlanSearch(TurnReplySearch):
             confirmed_gain += gain
             confirmed_scores = None
             if third_possible:
-                confirmed_scores = self._third_turn_scores(
+                confirmed_scores, _ = self._third_turn_scores(
                     confirmed_raw, confirmed_alt, player, source_events, metrics,
                     max_actions=self.config.third_turn_max_actions,
                 )

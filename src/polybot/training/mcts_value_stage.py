@@ -48,6 +48,7 @@ class MCTSValueStage:
     benchmark_scale: float = 0.25
     minimum_arena_maps: int = 8
     minimum_gain: float = 0.02
+    leaf_selection_roots: int = 0
 
     def __post_init__(self):
         sizes = (self.collection_games, self.selection_games, self.arena_games)
@@ -57,7 +58,8 @@ class MCTSValueStage:
             raise ValueError("accepted search games must be zero or a positive even count")
         if not 2 <= self.minimum_arena_maps <= self.arena_games // 2:
             raise ValueError("minimum value arena maps must be between two and half the arena game count")
-        if self.positions_per_game < len(VALUE_PHASES) or self.leaf_roots < 0 or self.leaf_repeats < 1:
+        if (self.positions_per_game < len(VALUE_PHASES) or min(self.leaf_roots, self.leaf_selection_roots) < 0
+                or self.leaf_repeats < 1):
             raise ValueError("value collection requires all game phases and a valid leaf budget")
         if self.replay_capacity < 2 or not 1 <= self.batch_size <= self.replay_capacity or self.updates < 1:
             raise ValueError("value updates and batch size must fit the replay capacity")
@@ -129,6 +131,24 @@ def _mixed_value_rows(terminal, simulated, seed):
         if limit:
             rows.extend(phase_leaves[index] for index in rng.choice(len(phase_leaves), limit, replace=False))
     return rows
+
+
+def _leaf_root_sample(probes, limit, seed):
+    rng = np.random.default_rng(seed)
+    seen = 0
+
+    def remember_probe(example, position, prefix):
+        nonlocal seen
+        seen += 1
+        slot = seen - 1 if seen <= limit else int(rng.integers(seen))
+        if slot < limit:
+            probe = (example, position, tuple(prefix))
+            if slot == len(probes):
+                probes.append(probe)
+            else:
+                probes[slot] = probe
+
+    return remember_probe
 
 
 @isolated_rng()
@@ -257,20 +277,6 @@ def run_mcts_value_stage(
         **reply_options,
     )
     probes = []
-    rng = np.random.default_rng(training.seed)
-    seen = 0
-
-    def remember_probe(example, position, prefix):
-        nonlocal seen
-        seen += 1
-        slot = seen - 1 if seen <= settings.leaf_roots else int(rng.integers(seen))
-        if slot < settings.leaf_roots:
-            probe = (example, position, tuple(prefix))
-            if slot == len(probes):
-                probes.append(probe)
-            else:
-                probes[slot] = probe
-
     unavailable = protected | set(league_training_maps) | used_training
 
     def collect_training(source, games, preferred_seed, scale, callback=None, **collection_options):
@@ -298,7 +304,8 @@ def run_mcts_value_stage(
 
     collection = {"raw": collect_training(
         "raw", settings.collection_games, training.seed + 50_000_021, 0.0,
-        remember_probe if settings.leaf_roots else None, **sampling_options,
+        _leaf_root_sample(probes, settings.leaf_roots, training.seed) if settings.leaf_roots else None,
+        **sampling_options,
     )}
     if settings.accepted_search_games and (approved_path or turn_reply is not None):
         source = "approved_search" if approved_path else "zero_search"
@@ -311,23 +318,65 @@ def run_mcts_value_stage(
             "mcts", settings.accepted_search_games, training.seed + 130_000_032,
             settings.benchmark_scale if approved_path else 0.0, **search_collection_options,
         )
+    leaf_options = dict(positions_per_game=2, repeats=settings.leaf_repeats,
+                        leaf_value_scale=settings.benchmark_scale if approved_path else 0.0, **pool)
     simulated = []
     if probes:
         simulated, leaf_report = collect_mcts_leaf_value_positions(
-            candidate, opponent, training, mcts, probes, positions_per_game=2,
-            leaf_value_scale=settings.benchmark_scale if approved_path else 0.0,
-            repeats=settings.leaf_repeats, **pool,
+            candidate, opponent, training, mcts, probes, **leaf_options,
         )
     else:
         leaf_report = {"positions": 0, "reason": "no_collected_roots"}
+    selection_probes = []
+    selection_training = replace(training, seed=selection_seed)
     validation, validation_report = collect_value_replay_games(
-        candidate, opponent, replace(training, seed=selection_seed), mcts, settings.selection_games,
+        candidate, opponent, selection_training, mcts, settings.selection_games,
         source="raw", leaf_value_scale=0.0, excluded_map_seeds=(
             (protected - selection_maps) | used_training | terminal.attempted_map_seeds | set(league_training_maps)
         ),
         positions_per_game=settings.positions_per_game, label="MCTS value selection",
         replace_incomplete=False, **pool, **sampling_options,
+        **({"position_callback": _leaf_root_sample(selection_probes, settings.leaf_selection_roots, selection_seed)}
+           if settings.leaf_selection_roots else {}),
     )
+    raw_selection_complete = (
+        validation_report.get("valid", False)
+        and len({row.game_key[0] for row in validation}) >= 2
+    )
+    fit_selection_valid = raw_selection_complete and {row.phase for row in validation} >= set(VALUE_PHASES)
+    validation_source = "mcts_value_terminal_holdout"
+    leaf_selection = None
+    if settings.leaf_selection_roots:
+        fit_selection_valid = False
+        selected_leaves, leaf_selection = [], {}
+        labelled_maps = set()
+        leaf_reason = "invalid_raw_selection" if not raw_selection_complete else "no_collected_roots"
+        if raw_selection_complete and selection_probes:
+            selected_leaves, leaf_selection = collect_mcts_leaf_value_positions(
+                candidate, opponent, selection_training, mcts, selection_probes,
+                label="MCTS value selection leaves", **leaf_options,
+            )
+            labelled_maps = {row.game_key[0] for row in selected_leaves}
+            if labelled_maps - selection_maps:
+                raise RuntimeError("MCTS leaf selection returned labels outside its held-out maps")
+            if len(selected_leaves) < 8:
+                leaf_reason = "insufficient_leaf_positions"
+            elif len(labelled_maps) < 2:
+                leaf_reason = "insufficient_leaf_maps"
+            else:
+                fit_selection_valid = True
+                leaf_reason = "native_leaf_selection"
+                validation = selected_leaves
+                validation_source = "mcts_value_native_leaf_holdout"
+        leaf_selection = {
+            **leaf_selection, "positions": len(selected_leaves), "source_roots": len(selection_probes),
+            "labelled_maps": len(labelled_maps),
+            "validation_source": validation_source if fit_selection_valid else None,
+            "reason": leaf_reason,
+        }
+        run.event("mcts_value_leaf_selection", **leaf_selection)
+        print(f"MCTS value leaf selection | positions={leaf_selection['positions']} | "
+              f"maps={leaf_selection['labelled_maps']} | reason={leaf_reason}", flush=True)
     terminal_rows = terminal.snapshot()
     training_rows = _mixed_value_rows(terminal_rows, simulated, training.seed)
     report = {
@@ -342,15 +391,14 @@ def run_mcts_value_stage(
         "training_map_seeds": sorted(used_training | terminal.attempted_map_seeds),
         "reserved_map_seeds": sorted(protected),
         "sampled_leaf_positions": len(training_rows) - len(terminal_rows),
-        "reason": "insufficient_terminal_selection",
+        "reason": ("insufficient_native_leaf_selection" if leaf_selection is not None and raw_selection_complete
+                   else "insufficient_terminal_selection"),
     }
+    if leaf_selection is not None:
+        report["leaf_selection"] = leaf_selection
     if turn_reply is not None:
         report["turn_reply_collection"] = identity["turn_reply_collection"]
-    if (
-        validation_report.get("valid", False)
-        and len({row.game_key[0] for row in validation}) >= 2
-        and {row.phase for row in validation} >= set(VALUE_PHASES)
-    ):
+    if fit_selection_valid:
         fit_settings = FlatImprovements(
             value_updates=settings.updates, value_batch_size=settings.batch_size,
             value_learning_rate=settings.learning_rate, value_fit_backoffs=0,
@@ -361,7 +409,7 @@ def run_mcts_value_stage(
         try:
             fit = fit_value_head(
                 candidate, training, training_rows, validation, fit_settings, seed=training.seed,
-                validation_source="mcts_value_terminal_holdout", keep_best_update=True,
+                validation_source=validation_source, keep_best_update=True,
             )
             report.update(fit=fit, reason=fit["reason"])
             if fit["kept"]:

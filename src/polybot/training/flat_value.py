@@ -236,6 +236,7 @@ def _paired_metrics(predictions, reference, perspective, examples, difference_we
     gaps = _value_gap(predictions, perspective)
     reference_gaps = _value_gap(reference, perspective)
     informative = reference_gaps != 0
+    informative_count = int(informative.sum().item())
     mse = F.mse_loss(predictions, reference).item()
     gap_mse = F.mse_loss(gaps, reference_gaps).item()
     metrics = _metrics_by_phase(
@@ -243,9 +244,11 @@ def _paired_metrics(predictions, reference, perspective, examples, difference_we
     )
     return {
         **metrics, "value_mse": mse, "gap_mse": gap_mse, "gap_rmse": float(np.sqrt(gap_mse)),
-        "informative_pairs": int(informative.sum().item()),
+        "informative_pairs": informative_count,
+        "informative_gap_rmse": float(F.mse_loss(gaps[informative], reference_gaps[informative]).sqrt().item())
+        if informative_count else None,
         "preference_accuracy": float(((gaps[informative] * reference_gaps[informative]) > 0).float().mean().item())
-        if informative.any() else None,
+        if informative_count else None,
         "selection_loss": mse + difference_weight * gap_mse / 4.0,
     }
 
@@ -257,6 +260,7 @@ def fit_paired_value_heads(
     update_callback: Callable[[str, int, Mapping[str, Any]], None] | None = None,
     selection_by_variant: bool = False,
     full_batch: bool = False,
+    balance_by_phase: bool = True,
 ) -> tuple[dict[str, dict[str, torch.Tensor]], dict[str, Any]]:
     """Fit MSE and MSE-plus-gap heads from the same initialization and pair batches."""
     if not loss_variants or set(loss_variants) - {"mse", "delta", "mse_delta"}:
@@ -283,7 +287,7 @@ def fit_paired_value_heads(
     else:
         groups = {}
         for index, pair in enumerate(pairs):
-            groups.setdefault(_phase(pair[0]), []).append(index)
+            groups.setdefault(_phase(pair[0]) if balance_by_phase else None, []).append(index)
         buckets = list(groups.values())
         rng = np.random.default_rng(seed ^ 0x43524954)
         batches = [torch.as_tensor([

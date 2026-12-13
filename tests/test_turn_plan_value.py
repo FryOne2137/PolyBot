@@ -1,3 +1,4 @@
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -36,6 +37,30 @@ def test_replay_preserves_paired_rows_and_map_reservations(tmp_path):
     assert len(value.load_turn_plan_replay(path, identity=identity)) == 2
 
 
+def test_third_turn_replay_stores_local_targets_in_a_separate_identity(tmp_path):
+    original = tmp_path / "two-turn.npz"
+    followup = tmp_path / "three-turn.npz"
+    identity = {"feature_width": 2, "feature_source": "detached_after_opponent_turn"}
+    h3_identity = {**identity, "feature_source": value.THIRD_TURN_REPLAY_SOURCE}
+    legacy = _examples(11)
+    h3_rows = [replace(row, return_target=-row.return_target, to_root_sign=-1) for row in _examples(11)]
+
+    value.save_turn_plan_replay(original, legacy, identity=identity)
+    old_bytes = original.read_bytes()
+    value.save_turn_plan_replay(followup, h3_rows, identity=h3_identity, reserved_map_seeds=(101,))
+    restored = value.load_turn_plan_replay(followup, identity=h3_identity)
+    assert [row.to_root_sign for row in restored] == [-1, -1]
+    assert [row.return_target for row in restored] == [1, -1]
+    assert value.turn_plan_replay_maps(followup, identity=h3_identity) == ({11}, {101})
+    with pytest.raises(ValueError, match="identity"):
+        value.load_turn_plan_replay(followup, identity=identity)
+    with pytest.raises(ValueError, match="malformed"):
+        value.save_turn_plan_replay(followup, legacy, identity=h3_identity)
+    with pytest.raises(ValueError, match="malformed"):
+        value.save_turn_plan_replay(original, h3_rows, identity=identity)
+    assert original.read_bytes() == old_bytes
+
+
 class _Candidate(nn.Module):
     def __init__(self):
         super().__init__()
@@ -63,11 +88,12 @@ def test_fit_selects_preference_gain_and_restores_original_weights():
         value.fit_turn_plan_value(candidate, replay, replay, settings, seed=13, minimum_informative_pairs=2)
 
 
-def test_label_uses_only_complete_repeats_and_preserves_acting_perspective(monkeypatch):
+@pytest.mark.parametrize("horizon, other_seat, expected_sign", [(2, 1, 1), (3, 0, -1)])
+def test_label_uses_only_complete_repeats_and_preserves_acting_perspective(monkeypatch, horizon, other_seat, expected_sign):
     candidate = _Candidate()
     context = {"map_seed": 11, "game_index": 0, "seat": 1, "moves": 8}
     key = 11, 0, 1, 8
-    world = SimpleNamespace(is_done=lambda: False, current_player=lambda: 1)
+    world = SimpleNamespace(is_done=lambda: False, current_player=lambda: other_seat)
     raw = SimpleNamespace(world=world, features=np.array([0, 3]), terminal=None)
     alternative = SimpleNamespace(world=world, features=np.array([1, 3]), terminal=None)
     pair = SimpleNamespace(raw=raw, alternative=alternative, player=1, turn=8)
@@ -82,15 +108,67 @@ def test_label_uses_only_complete_repeats_and_preserves_acting_perspective(monke
     monkeypatch.setattr(value, "_rollout_values", outcomes)
     examples, report = value.label_turn_plan_pairs(
         candidate, candidate, [(context, pair)], SimpleNamespace(seed=14, max_moves=1600),
-        visible_action_history=32, repeats=3,
+        visible_action_history=32, repeats=3, horizon=horizon,
     )
     assert report["completed_rollout_pairs"] == 2
     assert report["informative_pairs"] == 1
     assert report["rollouts"][0]["terminal_scores"][1] == [1, None]
+    assert report["rollouts"][0]["paired_targets"] == [-1, 0.5]
+    assert report["terminal_scores_perspective"] == "root_seat"
     assert [row.game_key for row in examples] == [key, key]
-    assert [row.return_target for row in examples] == [-1, 0.5]
-    assert all(row.to_root_sign == 1 for row in examples)
+    assert [row.return_target for row in examples] == [-expected_sign, 0.5 * expected_sign]
+    assert all(row.to_root_sign == expected_sign for row in examples)
     assert candidate.training
+    with pytest.raises(ValueError, match="expected acting seat"):
+        value.label_turn_plan_pairs(
+            candidate, candidate, [(context, pair)], SimpleNamespace(seed=14, max_moves=1600),
+            visible_action_history=32, horizon=5 - horizon,
+        )
+
+
+def test_third_turn_continuations_start_on_the_opponents_policy(monkeypatch):
+    class World:
+        def current_player(self):
+            return 0
+
+        def is_done(self):
+            return False
+
+        def model_request_numpy(self):
+            return {"map_tokens": np.zeros((1, 2)), "actions": {"action_id": [0, 1]}}
+
+        def step_fast(self, action):
+            return True, True, 0.0, action, 1
+
+    class Policy(_Candidate):
+        def __init__(self, logits):
+            super().__init__()
+            self.logits = torch.tensor(logits, dtype=torch.float32)
+            self.calls = 0
+
+        def forward(self, *args, **kwargs):
+            self.calls += 1
+            return SimpleNamespace(policy_logits=self.logits.expand(len(args[4]), -1))
+
+    def pack(packets, device, events):
+        inf = torch.zeros(len(packets), 2)
+        return SimpleNamespace(map_tokens=inf, global_features=inf, action_categorical=inf,
+                               action_continuous=inf, event_features=inf, action_mask=inf == 0)
+
+    monkeypatch.setattr(value, "packets_to_tensors", pack)
+    monkeypatch.setattr(value, "belief_world_events", lambda *args: {})
+    root = Policy([0, 1])
+    enemy = Policy([1, 0])
+    leaf = SimpleNamespace(world=World(), make_world=World, source_events={}, features=np.zeros(2), terminal=None)
+    context = {"map_seed": 11, "game_index": 0, "seat": 1, "moves": 8}
+    pair = SimpleNamespace(raw=leaf, alternative=leaf, player=1, turn=8)
+    examples, report = value.label_turn_plan_pairs(
+        root, enemy, [(context, pair)], SimpleNamespace(seed=14, max_moves=1600),
+        visible_action_history=0, repeats=1, horizon=3, temperature=0,
+    )
+    assert root.calls == 0 and enemy.calls == 1
+    assert [row.return_target for row in examples] == [1, 1]
+    assert report["rollouts"][0]["terminal_scores"] == [[-1, -1]]
 
 
 def test_alternate_branches_share_random_streams_even_across_inference_batches(monkeypatch):

@@ -100,6 +100,7 @@ def test_full_turn_can_improve_the_raw_plan_after_the_same_first_move(monkeypatc
     assert np.allclose(decision.pair.raw.features, [-0.6])
     assert np.allclose(decision.pair.alternative.features, [0.6])
     assert decision.pair.alternative.make_world().trace == [10, 20, 10]
+    assert decision.pair.followup is None
     assert root.trace == []
 
 
@@ -135,9 +136,14 @@ def test_budget_cutoff_does_not_score_unfinished_reply(monkeypatch):
     assert decision.metrics["simulated_actions"] == 6
 
 
-def test_third_turn_flips_opponent_value_and_preserves_captured_leaves(monkeypatch):
-    search = _planner(monkeypatch, world_type=_ThirdTurnWorld, third_turn_max_actions=2)
-    root = _ThirdTurnWorld()
+@pytest.mark.parametrize("root_player", [0, 1])
+def test_third_turn_flips_opponent_value_and_preserves_captured_leaves(monkeypatch, root_player):
+    class World(_ThirdTurnWorld):
+        def current_player(self):
+            return super().current_player() ^ root_player
+
+    search = _planner(monkeypatch, world_type=World, third_turn_max_actions=2)
+    root = World()
     decision = search.decide(root, raw_action=10, seed=7, capture_pair=True)
     assert decision.reason == "plan_selected"
     assert decision.actions == (10, 20)
@@ -149,6 +155,17 @@ def test_third_turn_flips_opponent_value_and_preserves_captured_leaves(monkeypat
     assert decision.pair.raw.world.trace == [10, 10, 10]
     assert decision.pair.alternative.world.trace == [10, 20, 10]
     assert decision.pair.alternative.make_world().trace == [10, 20, 10]
+    followup = decision.pair.followup
+    assert followup is not None and followup.player == decision.pair.player == root_player
+    assert followup.turn == decision.pair.turn
+    for leaf, trace, value in (
+        (followup.raw, [10, 10, 10, 10, 10], 0.8),
+        (followup.alternative, [10, 20, 10, 10, 10], -0.8),
+    ):
+        assert leaf.world.current_player() != root_player
+        assert leaf.actions_taken == 5
+        assert leaf.world.trace == leaf.make_world().trace == trace
+        assert leaf.features == pytest.approx([value])
     assert root.trace == []
 
 
@@ -176,6 +193,15 @@ def test_incomplete_third_turn_preserves_two_turn_decision(monkeypatch, timeout_
     assert decision.metrics["third_turn_incomplete_pairs"] == 1
     assert decision.metrics["third_turn_complete_pairs"] == int(timeout_at_confirmation)
     assert decision.metrics["third_turn_decisions_changed"] == 0
+
+
+def test_third_turn_cutoff_leaves_only_the_complete_two_turn_pair(monkeypatch):
+    search = _planner(monkeypatch, world_type=_ThirdTurnWorld, third_turn_max_actions=1)
+    decision = search.decide(_ThirdTurnWorld(), raw_action=10, seed=7, capture_pair=True)
+    assert decision.metrics["third_turn_incomplete_pairs"] == 1
+    assert decision.pair is not None
+    assert decision.pair.alternative.world.trace == [10, 20, 10]
+    assert decision.pair.followup is None
 
 
 def test_diagnostic_preserves_actual_third_turn_veto(monkeypatch):

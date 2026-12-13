@@ -56,6 +56,12 @@ class TurnReplyConfig:
             raise ValueError("third-turn value gap must be in [0, 2]")
 
 
+@dataclass(frozen=True)
+class FollowupTurnLeaf:
+    features: np.ndarray
+    actions: tuple[int, ...]
+
+
 @dataclass
 class PairedTurnResult:
     scores: np.ndarray
@@ -63,6 +69,7 @@ class PairedTurnResult:
     inference_rows: int
     unfinished_branches: int
     next_actions: np.ndarray | None = None
+    followup_leaves: tuple[FollowupTurnLeaf | None, ...] | None = None
 
 
 class TurnReplySearch:
@@ -259,10 +266,11 @@ class TurnReplySearch:
 
     @torch.inference_mode()
     def score_followup_turns(self, branches, root_players, source_events, first_actions, previous_scores, *,
-                             max_actions, value_scale=1.0):
+                             max_actions, value_scale=1.0, capture_leaves=False):
         """Play the second own turn and score the opposing observer at the handoff."""
         scores = np.where(first_actions >= 0, np.nan, previous_scores.reshape(-1))
         handed_off = np.zeros(len(branches), dtype=bool)
+        traces = [[] for _ in branches] if capture_leaves else None
         simulated_actions = inference_rows = 0
         for depth in range(max_actions):
             rows = np.flatnonzero(np.isnan(scores) & ~handed_off)
@@ -275,6 +283,8 @@ class TurnReplySearch:
                 inference_rows += evaluated
             for index, action in zip(rows, chosen, strict=True):
                 winner = _step_world(branches[index], int(action))
+                if traces is not None:
+                    traces[index].append(int(action))
                 if winner is not None:
                     scores[index] = _outcome(winner, root_players[index])
                 else:
@@ -283,15 +293,24 @@ class TurnReplySearch:
 
         complete = (np.isfinite(scores) | handed_off).reshape(-1, 2).all(axis=1)
         rows = np.flatnonzero(handed_off & np.repeat(complete, 2))
-        if rows.size and value_scale:
+        followup_leaves = [None] * len(branches) if capture_leaves else None
+        if rows.size and (value_scale or capture_leaves):
             events = [self._branch_events(branches, source_events, root_players, i) for i in rows]
             _, _, output = self._forward(self.model, [branches[i] for i in rows], events=events)
-            scores[rows] = -value_scale * output.value.reshape(-1).float().cpu().numpy()
+            scores[rows] = -value_scale * output.value.reshape(-1).float().cpu().numpy() if value_scale else 0.0
+            if followup_leaves is not None:
+                features = output.state.float().cpu().numpy()
+                for index, feature in zip(rows, features, strict=True):
+                    if np.isfinite(feature).all():
+                        followup_leaves[index] = FollowupTurnLeaf(feature, tuple(traces[index]))
             inference_rows += len(rows)
         elif rows.size:
             scores[rows] = 0.0
         unfinished = int((~(np.isfinite(scores) | handed_off)).sum())
-        return PairedTurnResult(scores.reshape(-1, 2), simulated_actions, inference_rows, unfinished)
+        return PairedTurnResult(
+            scores.reshape(-1, 2), simulated_actions, inference_rows, unfinished,
+            followup_leaves=None if followup_leaves is None else tuple(followup_leaves),
+        )
 
     def _score_branches(self, worlds, actions, root_player):
         scores, ready, branches, steps = self._rollout_branches(worlds, actions, root_player)

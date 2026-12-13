@@ -1,6 +1,7 @@
 from copy import deepcopy
 from dataclasses import replace
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -77,6 +78,92 @@ def test_replay_update_keeps_historical_pairs_above_the_new_per_game_limit(tmp_p
     assert [(row.game_key, row.return_target) for row in replay] == [
         (row.game_key, row.return_target) for row in historical + fresh
     ]
+
+
+def test_followup_collection_shares_the_pair_limit_with_post_reply_labels(monkeypatch):
+    settings = curriculum.TurnPlanCurriculum(pairs_per_game=3)
+    maps = (2137, 2138)
+    by_horizon = {}
+
+    def play(*args, plan_pair_callback, **kwargs):
+        for seed in maps:
+            for seat in (0, 1):
+                for move in range(10):
+                    plan_pair_callback({"map_seed": seed, "seat": seat, "moves": move}, SimpleNamespace(followup=move))
+        return {"valid": True}, []
+
+    def label(candidate, opponent, captures, *args, horizon=2, **kwargs):
+        by_horizon[horizon] = [(context["map_seed"], context["seat"]) for context, _ in captures]
+        return [], {"captured_pairs": len(captures)}
+
+    monkeypatch.setattr(curriculum, "_play", play)
+    monkeypatch.setattr(curriculum, "label_turn_plan_pairs", label)
+    _, report = curriculum._collect_pairs(
+        None, None, TrainingConfig(), MCTSConfig(), TurnPlanConfig(third_turn_max_actions=16), maps, settings,
+        {"visible_action_history": 32, "max_envs": 4}, "test collection",
+    )
+    for seed in maps:
+        for seat in (0, 1):
+            assert by_horizon[2].count((seed, seat)) == 1
+            assert by_horizon[3].count((seed, seat)) == 2
+    assert report["followup_labels"]["captured_pairs"] == 8
+
+
+def test_followup_training_reuses_previous_replay_and_tests_native_transfer_on_fresh_maps(monkeypatch, tmp_path):
+    candidate, opponent = _Candidate(), _Candidate()
+    settings = curriculum.TurnPlanCurriculum(collection_maps=2, selection_maps=2, arena_maps=8, minimum_arena_maps=8,
+                                             native_transfer_maps=8)
+    shallow, deep = TurnPlanConfig(), TurnPlanConfig(third_turn_max_actions=16)
+    original = deepcopy(candidate.value_head.state_dict())
+    proposed = {"weight": torch.full_like(original["weight"], 2.0)}
+    native_maps = []
+
+    def collect(*args):
+        plan, maps = args[4:6]
+        signs = (1, -1) if plan.third_turn_max_actions else (1,)
+        return [EncodedValuePosition(np.zeros(4, dtype=np.float32), 0, target, (seed, 0, 0, 0), "opening", sign)
+                for seed in maps for sign in signs for target in (-1.0, 1.0)], {}
+
+    def fit(model, replay, selection, followup_replay, followup_selection, *args, **kwargs):
+        assert len(replay) == len(selection) == 8
+        assert len(followup_replay) == len(followup_selection) == 4
+        assert all(row.to_root_sign == -1 for row in followup_replay + followup_selection)
+        assert {row.game_key[0] for row in replay + followup_replay}.isdisjoint(
+            row.game_key[0] for row in selection + followup_selection
+        )
+        return proposed, {"reason": "selection_improved"}
+
+    def play(model, opponent, training, mcts, maps, options, label, *, plan=None):
+        if label != "raw control":
+            assert plan.third_turn_max_actions == 16
+        return _game_rows(maps, label == "fitted turn plans")
+
+    def transfer(model, opponent, training, mcts, maps, **kwargs):
+        assert mcts.simulations == 32 and mcts.particles == 4
+        assert kwargs["leaf_value_scale"] == kwargs["opponent_value_scale"] == deep.value_scale
+        assert torch.equal(kwargs["old_head"]["weight"], original["weight"])
+        assert torch.equal(kwargs["new_head"]["weight"], proposed["weight"])
+        native_maps.extend(maps)
+        return {"accepted": False, "reason": "new_value_not_better_than_both"}
+
+    monkeypatch.setattr(curriculum, "_collect_pairs", collect)
+    monkeypatch.setattr(curriculum, "fit_turn_plan_value", lambda *args, **kwargs: (None, {}))
+    monkeypatch.setattr(curriculum, "fit_turn_plan_followup_value", fit)
+    monkeypatch.setattr(curriculum, "_play", play)
+    monkeypatch.setattr(curriculum, "evaluate_gameplay_value_stage", transfer)
+    options = dict(evaluation_seed=7253, replay_directory=tmp_path / "replay", checkpoint_dir=tmp_path / "models",
+                   checkpoint_prefix="test", pool_options={"visible_action_history": 32, "belief_retries": 4, "max_envs": 4})
+    old = curriculum.run_turn_plan_round(candidate, opponent, TrainingConfig(), MCTSConfig(), shallow, settings,
+                                         FlatImprovements(), run=TrainingRun(tmp_path / "old"), **options)
+    new = curriculum.run_turn_plan_round(candidate, opponent, TrainingConfig(), MCTSConfig(), deep, settings,
+                                         FlatImprovements(), run=TrainingRun(tmp_path / "new"), **options)
+    assert old["replay_path"] == new["replay_path"] != new["followup_replay_path"]
+    assert new["replay_pairs"] == 4 and new["followup_replay_pairs"] == 2
+    assert new["value_accepted"] and new["value_checkpoint"].is_file()
+    assert not new["native_value_transfer"]["accepted"]
+    assert native_maps == list(new["maps"]["native_transfer"])
+    assert set(native_maps).isdisjoint(seed for name, maps in new["maps"].items() if name != "native_transfer" for seed in maps)
+    assert torch.equal(candidate.value_head.weight, proposed["weight"])
 
 
 @pytest.mark.parametrize("improves_gameplay", [False, True])

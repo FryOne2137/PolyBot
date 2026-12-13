@@ -17,9 +17,11 @@ from ..infrastructure.model_io import save_model
 from .flat_experiments import model_fingerprint
 from .mcts_value_replay import value_replay_identity
 from .mcts_value_stage import _fingerprint, _fresh_map_seed, _frozen_fingerprint
-from .mcts_value_stage_arena import _paired_comparison
+from .mcts_value_stage_arena import _paired_comparison, evaluate_gameplay_value_stage
+from .turn_plan_followup_fit import fit_turn_plan_followup_value
 from .turn_plan_policy import encode_policy_target, fit_turn_plan_policy
 from .turn_plan_value import (
+    THIRD_TURN_REPLAY_SOURCE,
     fit_turn_plan_value,
     label_turn_plan_pairs,
     load_turn_plan_replay,
@@ -41,6 +43,7 @@ class TurnPlanCurriculum:
     minimum_gain: float = 0.02
     policy_updates: int = 0
     diagnostic_maps: int = 0
+    native_transfer_maps: int = 0
 
     def __post_init__(self):
         if min(self.collection_maps, self.selection_maps, self.minimum_arena_maps) < 2:
@@ -56,6 +59,8 @@ class TurnPlanCurriculum:
             raise ValueError("invalid policy update budget or admission margin")
         if self.diagnostic_maps < 0:
             raise ValueError("turn plan diagnostic map count must be nonnegative")
+        if self.native_transfer_maps and self.native_transfer_maps < 2:
+            raise ValueError("native MCTS transfer needs at least two paired maps")
 
 
 def _allocate_schedules(database_path, seed, evaluation_seed, settings):
@@ -78,6 +83,8 @@ def _allocate_schedules(database_path, seed, evaluation_seed, settings):
             ])
         if settings.diagnostic_maps:
             blocks.append(("diagnostics", evaluation_seed + 250_000_029, settings.diagnostic_maps))
+        if settings.native_transfer_maps:
+            blocks.append(("native_transfer", evaluation_seed + 350_000_033, settings.native_transfer_maps))
         for split, preferred, count in blocks:
             first = _fresh_map_seed(preferred, 2 * count, history.keys())
             maps = tuple(range(first, first + count))
@@ -85,7 +92,7 @@ def _allocate_schedules(database_path, seed, evaluation_seed, settings):
             database.executemany("INSERT INTO maps VALUES (?, ?)", ((item, split) for item in maps))
             history.update(dict.fromkeys(maps, split))
     held_out = tuple(seed for seed, split in history.items()
-                     if split in {"selection", "value_arena", "policy_arena", "diagnostics"})
+                     if split in {"selection", "value_arena", "policy_arena", "diagnostics", "native_transfer"})
     outside_selection = tuple(seed for seed, split in history.items() if split != "selection")
     return schedules, held_out, outside_selection
 
@@ -131,8 +138,7 @@ def _collect_pairs(candidate, opponent, training, mcts, plan, maps, settings, po
     captured = defaultdict(list)
     seen = Counter()
 
-    def capture(context, pair):
-        key = (int(context["map_seed"]), int(context["seat"]))
+    def retain(key, context, pair):
         seen[key] += 1
         sample = captured[key]
         if len(sample) < settings.pairs_per_game:
@@ -142,19 +148,46 @@ def _collect_pairs(candidate, opponent, training, mcts, plan, maps, settings, po
         if index < len(sample):
             sample[index] = (context, pair)
 
+    def capture(context, pair):
+        key = (int(context["map_seed"]), int(context["seat"]))
+        retain((2, *key), context, pair)
+        if plan.third_turn_max_actions and pair.followup is not None:
+            retain((3, *key), context, pair.followup)
+
     evaluation, _ = _play(
         candidate, opponent, training, mcts, maps, pool_options, label,
         plan=plan, plan_pair_callback=capture,
     )
     if not evaluation["valid"]:
         return [], {"evaluation": evaluation, "reason": "invalid_collection"}
+    after_reply, after_followup = [], []
+    for (horizon, seed, seat), sample in captured.items():
+        if horizon != 2:
+            continue
+        followups = captured.get((3, seed, seat), ())
+        # Share the game budget across horizons, prioritizing the less common
+        # full follow-ups while retaining a post-reply example when possible.
+        budget = settings.pairs_per_game
+        followup_count = min(len(followups), max(1, budget - 1))
+        reply_count = min(len(sample), budget - followup_count)
+        after_reply.extend(sample[:reply_count])
+        after_followup.extend(followups[:budget - reply_count])
+    rollout_options = {
+        "visible_action_history": pool_options["visible_action_history"], "repeats": settings.rollout_repeats,
+        "temperature": settings.rollout_temperature, "max_actions": settings.rollout_max_actions,
+        "batch_size": max(2, pool_options["max_envs"]),
+    }
+    label_training = replace(training, seed=int(maps[0]))
     rows, labels = label_turn_plan_pairs(
-        candidate, opponent, [item for sample in captured.values() for item in sample],
-        replace(training, seed=int(maps[0])), visible_action_history=pool_options["visible_action_history"],
-        repeats=settings.rollout_repeats, temperature=settings.rollout_temperature,
-        max_actions=settings.rollout_max_actions, batch_size=max(2, pool_options["max_envs"]),
+        candidate, opponent, after_reply, label_training, **rollout_options,
     )
-    return rows, {"evaluation": evaluation, "labels": labels}
+    report = {"evaluation": evaluation, "labels": labels}
+    if plan.third_turn_max_actions:
+        followup_rows, report["followup_labels"] = label_turn_plan_pairs(
+            candidate, opponent, after_followup, label_training, horizon=3, **rollout_options,
+        )
+        rows.extend(followup_rows)
+    return rows, report
 
 
 def _update_replay(database_path, replay_path, identity, rows, maps, reserved, capacity):
@@ -181,9 +214,9 @@ def run_turn_plan_round(
     database_path = replay_directory / "maps.sqlite"
     schedules, reserved, outside_selection = _allocate_schedules(database_path, training.seed, evaluation_seed, settings)
     planner_identity = asdict(plan)
-    if not plan.third_turn_max_actions:
-        # Preserve the identity of replays recorded before the benchmark option existed.
-        del planner_identity["third_turn_max_actions"], planner_identity["third_turn_value_gap"]
+    # Post-reply labels use the same features and frozen continuation policies
+    # when follow-ups are enabled. Keep the existing replay identity for them.
+    del planner_identity["third_turn_max_actions"], planner_identity["third_turn_value_gap"]
     identity = {
         **value_replay_identity(candidate, training, visible_action_history=pool_options["visible_action_history"]),
         "feature_source": "detached_after_opponent_turn",
@@ -197,34 +230,65 @@ def run_turn_plan_round(
     replay_path = replay_directory / f"pairs-{_fingerprint(identity)[:16]}.npz"
     selection_identity = {**identity, "split": "selection"}
     selection_path = replay_directory / f"selection-{_fingerprint(selection_identity)[:16]}.npz"
+    followup_artifacts = {}
+    if plan.third_turn_max_actions:
+        followup_identity = {**identity, "feature_source": THIRD_TURN_REPLAY_SOURCE, "planner": asdict(plan)}
+        followup_selection_identity = {**followup_identity, "split": "selection"}
+        followup_replay_path = replay_directory / f"pairs-followup-{_fingerprint(followup_identity)[:16]}.npz"
+        followup_selection_path = replay_directory / f"selection-followup-{_fingerprint(followup_selection_identity)[:16]}.npz"
+        followup_artifacts = {
+            "followup_replay_identity": followup_identity, "followup_replay_path": followup_replay_path,
+            "followup_selection_path": followup_selection_path,
+        }
     run.write_config(training=training, plan=plan, settings=settings, value=value_settings,
-                     maps=schedules, replay_identity=identity, replay_path=replay_path, selection_path=selection_path)
+                     maps=schedules, replay_identity=identity, replay_path=replay_path, selection_path=selection_path,
+                     **followup_artifacts)
     candidate.eval()
     opponent.eval()
     training_rows, collection = _collect_pairs(
         candidate, opponent, training, mcts, plan, schedules["train"], settings, pool_options, "value training plans",
     )
     replay = _update_replay(
-        database_path, replay_path, identity, training_rows, schedules["train"], reserved, value_settings.value_capacity,
+        database_path, replay_path, identity, [row for row in training_rows if row.to_root_sign == 1],
+        schedules["train"], reserved, value_settings.value_capacity,
     )
     selection_rows, validation = _collect_pairs(
         candidate, opponent, training, mcts, plan, schedules["selection"], settings, pool_options, "value selection plans",
     )
     selection = _update_replay(
-        database_path, selection_path, selection_identity, selection_rows, schedules["selection"],
+        database_path, selection_path, selection_identity, [row for row in selection_rows if row.to_root_sign == 1],
+        schedules["selection"],
         outside_selection, value_settings.value_capacity,
     )
-    candidate_head, fit = fit_turn_plan_value(
-        candidate, replay, selection, value_settings, seed=training.seed,
-        minimum_informative_pairs=settings.minimum_informative_pairs,
-    )
+    fit_options = {"seed": training.seed, "minimum_informative_pairs": settings.minimum_informative_pairs}
+    followup_counts = {}
+    if plan.third_turn_max_actions:
+        followup_replay = _update_replay(
+            database_path, followup_replay_path, followup_identity, [row for row in training_rows if row.to_root_sign == -1],
+            schedules["train"], reserved, value_settings.value_capacity,
+        )
+        followup_selection = _update_replay(
+            database_path, followup_selection_path, followup_selection_identity,
+            [row for row in selection_rows if row.to_root_sign == -1], schedules["selection"],
+            outside_selection, value_settings.value_capacity,
+        )
+        candidate_head, fit = fit_turn_plan_followup_value(
+            candidate, replay, selection, followup_replay, followup_selection, value_settings, **fit_options,
+        )
+        followup_counts = {"followup_replay_pairs": len(followup_replay) // 2,
+                           "followup_selection_pairs": len(followup_selection) // 2}
+    else:
+        candidate_head, fit = fit_turn_plan_value(candidate, replay, selection, value_settings, **fit_options)
     report = {
         "maps": schedules, "collection": collection, "selection": validation,
         "replay_pairs": len(replay) // 2, "selection_pairs": len(selection) // 2,
         "replay_path": replay_path, "selection_path": selection_path,
         "value_fit": fit, "value_accepted": False, "policy_accepted": False,
         "value_checkpoint": None, "policy_checkpoint": None,
+        **followup_artifacts, **followup_counts,
     }
+    if settings.native_transfer_maps:
+        report["native_value_transfer"] = {"accepted": False, "reason": "waiting_for_value_admission"}
     run.event("turn_plan_value_fit", **fit)
     if candidate_head is None and not settings.policy_updates:
         return report
@@ -254,6 +318,20 @@ def run_turn_plan_round(
         finally:
             if not keep:
                 candidate.value_head.load_state_dict(original)
+        if keep and settings.native_transfer_maps:
+            maps = schedules["native_transfer"]
+            try:
+                transfer = evaluate_gameplay_value_stage(
+                    candidate, opponent, replace(training, seed=maps[0]), replace(mcts, simulations=32, particles=4), maps,
+                    old_head=original, new_head=candidate_head, leaf_value_scale=plan.value_scale,
+                    opponent_value_scale=plan.value_scale, min_paired_maps=min(len(maps), settings.minimum_arena_maps),
+                    min_gain=settings.minimum_gain, **{**pool_options, "belief_action_mode": "root_shield"},
+                )
+            except (RuntimeError, ValueError) as error:
+                transfer = {"accepted": False, "reason": "native_transfer_failed", "error": str(error)}
+            transfer["value_checkpoint"] = str(report["value_checkpoint"])
+            report["native_value_transfer"] = transfer
+            run.event("turn_plan_native_value_transfer", accepted=transfer["accepted"], reason=transfer["reason"])
 
     if settings.policy_updates and (report["value_accepted"] or teacher_verified["passed"]):
         _distil(candidate, opponent, training, mcts, plan, settings, value_settings,

@@ -30,10 +30,10 @@ def _capture_key(context):
 
 
 def _validate_rebuilt_leaf(leaf, world, player, history):
-    """The native clone ABI may lose the score anchor of a belief world."""
+    """Verify the acting seat and observer-specific inputs of the rebuilt leaf."""
     original = leaf.world.model_request_numpy()
     rebuilt = world.model_request_numpy()
-    if (world is leaf.world or world.is_done() or int(world.current_player()) != player
+    if (world is leaf.world or world.is_done() or int(world.current_player()) != int(leaf.world.current_player())
             or not np.array_equal(rebuilt["map_tokens"], original["map_tokens"])
             or not np.array_equal(rebuilt["actions"]["action_id"], original["actions"]["action_id"])):
         raise RuntimeError("replaying the detached turn plan changed its leaf")
@@ -121,11 +121,14 @@ def _rollout_values(models, jobs, *, seed, history, temperature, max_actions, ba
 
 
 def label_turn_plan_pairs(candidate, opponent, captures, training, *, visible_action_history,
-                          repeats=3, temperature=0.5, max_actions=320, batch_size=8):
-    """Use complete terminal pairs from identical seat random streams."""
+                          repeats=3, temperature=0.5, max_actions=320, batch_size=8, horizon=2):
+    """Label matched leaves with their acting seat's terminal value, using paired streams."""
+    if horizon not in (2, 3):
+        raise ValueError("turn-plan value labels require horizon 2 or 3")
     if (repeats < 1 or max_actions < 1 or batch_size < 1 or visible_action_history < 0
             or not np.isfinite(temperature) or temperature < 0):
         raise ValueError("invalid turn-plan rollout settings")
+    to_root_sign = 1 if horizon == 2 else -1
     jobs = []
     pairs = {}
     seen = set()
@@ -141,11 +144,12 @@ def label_turn_plan_pairs(candidate, opponent, captures, training, *, visible_ac
         if any(leaf.features is None or leaf.terminal is not None for leaf in leaves):
             unavailable += 1
             continue
+        leaf_player = pair.player if horizon == 2 else 1 - pair.player
         for leaf in leaves:
             features = np.asarray(leaf.features)
             if (features.shape != (candidate.config.d_model,) or not np.isfinite(features).all()
-                    or leaf.world.is_done() or int(leaf.world.current_player()) != pair.player):
-                raise ValueError("turn-plan value pair requires finite leaves after the opponent reply")
+                    or leaf.world.is_done() or int(leaf.world.current_player()) != leaf_player):
+                raise ValueError("turn-plan value pair requires finite leaves for the expected acting seat")
         pairs[key] = (pair.turn, leaves)
         for repeat in range(repeats):
             jobs.extend((key, branch, repeat, leaf) for branch, leaf in enumerate(leaves))
@@ -173,11 +177,13 @@ def label_turn_plan_pairs(candidate, opponent, captures, training, *, visible_ac
         if targets is not None:
             phase = VALUE_PHASES[0 if turn < 20 else 1 if turn < 60 else 2]
             examples.extend(EncodedValuePosition(np.asarray(leaf.features, dtype=np.float32).copy(),
-                                                 turn, float(target), key, phase)
+                                                 turn, to_root_sign * float(target), key, phase,
+                                                 to_root_sign=to_root_sign)
                             for leaf, target in zip(leaves, targets, strict=True))
         rows.append({"key": key, "terminal_scores": per_repeat, "paired_targets": targets,
                      "completed_repeats": len(complete)})
     return examples, {
+        "horizon": horizon, "value_to_root_sign": to_root_sign, "terminal_scores_perspective": "root_seat",
         "captured_pairs": len(seen), "unavailable_leaf_pairs": unavailable, "rollout_pairs": len(pairs),
         "labelled_pairs": len(examples) // 2, "completed_rollout_pairs": sum(row["completed_repeats"] for row in rows),
         "informative_pairs": sum(row["paired_targets"] is not None and row["paired_targets"][0] != row["paired_targets"][1]
@@ -186,6 +192,7 @@ def label_turn_plan_pairs(candidate, opponent, captures, training, *, visible_ac
 
 
 _REPLAY_SCHEMA = 1
+THIRD_TURN_REPLAY_SOURCE = "detached_after_own_followup"
 
 
 def _identity(identity):
@@ -215,7 +222,7 @@ def turn_plan_replay_maps(path, *, identity):
         return _metadata(archive, identity)
 
 
-def _checked_pairs(examples: Iterable[EncodedValuePosition], feature_width=None):
+def _checked_pairs(examples: Iterable[EncodedValuePosition], feature_width=None, *, to_root_sign=1):
     pairs = {}
     for row in examples:
         if not isinstance(row, EncodedValuePosition) or row.game_key is None or len(row.game_key) != 4:
@@ -230,7 +237,7 @@ def _checked_pairs(examples: Iterable[EncodedValuePosition], feature_width=None)
                 or (feature_width is not None and feature.shape != (feature_width,))
                 or row.phase not in VALUE_PHASES or not isinstance(row.turn, (int, np.integer))
                 or not 0 <= row.turn <= 2**31 - 1 or not -1.0 <= row.return_target <= 1.0
-                or row.to_root_sign != 1 or row.gap_weight != 1 or row.supervision_weight != 1):
+                or row.to_root_sign != to_root_sign or row.gap_weight != 1 or row.supervision_weight != 1):
             raise ValueError("turn-plan replay contains malformed value data")
         pairs.setdefault(key, []).append(row)
     if any(len(pair) != 2 or pair[0].phase != pair[1].phase or pair[0].turn != pair[1].turn
@@ -243,6 +250,10 @@ def _capacity_pairs(capacity):
     if capacity < 2:
         raise ValueError("turn-plan replay needs capacity for both branches")
     return capacity // 2
+
+
+def _replay_to_root_sign(identity):
+    return -1 if identity.get("feature_source") == THIRD_TURN_REPLAY_SOURCE else 1
 
 
 def load_turn_plan_replay(path, *, identity, reserved_map_seeds=(), capacity=4096):
@@ -262,10 +273,12 @@ def load_turn_plan_replay(path, *, identity, reserved_map_seeds=(), capacity=409
             or not all(np.issubdtype(array.dtype, np.integer) for array in (keys, turns, phases))
             or np.any((phases < 0) | (phases >= len(VALUE_PHASES))) or not set(keys[:, 0]) <= attempted):
         raise ValueError("turn-plan replay arrays have incompatible shapes or formats")
-    rows = [EncodedValuePosition(feature, int(turn), float(target), tuple(map(int, key)), VALUE_PHASES[int(phase)])
+    to_root_sign = _replay_to_root_sign(identity)
+    rows = [EncodedValuePosition(feature, int(turn), float(target), tuple(map(int, key)), VALUE_PHASES[int(phase)],
+                                to_root_sign=to_root_sign)
             for key, pair_features, pair_targets, turn, phase in zip(keys, features, targets, turns, phases, strict=True)
             for feature, target in zip(pair_features, pair_targets, strict=True)]
-    _checked_pairs(rows, width)
+    _checked_pairs(rows, width, to_root_sign=to_root_sign)
     return rows[-2 * limit:]
 
 
@@ -276,6 +289,7 @@ def save_turn_plan_replay(path, examples, *, identity, capacity=4096,
     limit = _capacity_pairs(capacity)
     stable_identity = _identity(identity)
     width = int(stable_identity["feature_width"])
+    to_root_sign = _replay_to_root_sign(stable_identity)
 
     def generation():
         try:
@@ -285,8 +299,9 @@ def save_turn_plan_replay(path, examples, *, identity, capacity=4096,
         return stat.st_ino, stat.st_mtime_ns, stat.st_size
 
     original = generation()
-    pairs = _checked_pairs(load_turn_plan_replay(path, identity=stable_identity, capacity=capacity), width)
-    for key, pair in _checked_pairs(examples, width).items():
+    pairs = _checked_pairs(load_turn_plan_replay(path, identity=stable_identity, capacity=capacity), width,
+                           to_root_sign=to_root_sign)
+    for key, pair in _checked_pairs(examples, width, to_root_sign=to_root_sign).items():
         prior = pairs.get(key)
         if prior is not None and any(
             a.turn != b.turn or a.phase != b.phase or a.return_target != b.return_target

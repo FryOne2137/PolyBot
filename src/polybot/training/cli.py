@@ -64,7 +64,7 @@ def add_turn_plan_options(parser: argparse.ArgumentParser, *, third_turn: bool =
     options.add_argument("--turn-plan-tactical-only", action=argparse.BooleanOptionalAction, default=True)
     if third_turn:
         options.add_argument("--turn-plan-third-turn-max-actions", type=int, default=0,
-                             help="Separate action cap per finalist branch; a positive limit adds a benchmark arm")
+                             help="Separate action cap per finalist branch (0 disables third-turn follow-ups)")
         options.add_argument("--turn-plan-third-turn-value-gap", type=float, default=0.15,
                              help="Maximum absolute two-turn score gap that permits a third turn")
 

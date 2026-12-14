@@ -80,6 +80,9 @@ ActionCallback = Callable[[np.ndarray, Mapping[str, np.ndarray], np.ndarray], No
 DecisionCallback = Callable[
     [np.ndarray, Mapping[str, np.ndarray], Mapping[str, np.ndarray], np.ndarray], None
 ]
+BeliefDecisionCallback = Callable[
+    [Mapping[str, int], Mapping[str, np.ndarray], int, int, int, np.ndarray], None
+]
 
 _EVALUATION_POSITION_RECOVERY_CYCLES = 2
 # A failed belief position must not turn an evaluation gate into an unbounded
@@ -2239,6 +2242,7 @@ def evaluate_matches_pool(
     game_callback: GameCallback | None = None,
     action_callback: ActionCallback | None = None,
     decision_callback: DecisionCallback | None = None,
+    belief_decision_callback: BeliefDecisionCallback | None = None,
     model_b_search_top_actions: int | None = None,
     model_b_search_random_actions: int | None = None,
     model_a_label: str = "model A",
@@ -2277,6 +2281,10 @@ def evaluate_matches_pool(
     ``action_callback`` observes the public positions and chosen action IDs
     before each step in fixed-pair evaluation, without extra inference.
 
+    ``belief_decision_callback`` runs before ``action_callback`` when a visited
+    MCTS action differs from raw. It borrows the public packet and the actor's
+    hypothetical maps from that search, including any successful recovery.
+
     ``turn_reply`` refines close decisions from model A's MCTS at turn starts.
     It uses the same accepted hypotheses and leaves the native visit counts alone.
 
@@ -2300,6 +2308,10 @@ def evaluate_matches_pool(
         raise ValueError("action collection requires fixed pairs")
     if decision_callback is not None and (model_b_uses_mcts or replace_failed_pairs):
         raise ValueError("decision collection requires a raw model B and fixed pairs")
+    if belief_decision_callback is not None and (
+        not model_a_uses_mcts or model_b_uses_mcts or replace_failed_pairs or turn_reply is not None
+    ):
+        raise ValueError("belief decision collection requires native MCTS model A, raw model B and fixed pairs")
     if turn_reply is not None and (not model_a_uses_mcts or model_b_uses_mcts or replace_failed_pairs):
         raise ValueError("turn-reply evaluation requires MCTS model A, raw model B and fixed pairs")
     if turn_plan is not None and (not raw_only or replace_failed_pairs):
@@ -2411,6 +2423,8 @@ def evaluate_matches_pool(
                 leaf_value_scale=leaf_value_scale,
                 opponent_leaf_value_scale=opponent_leaf_value_scale,
             )
+            if belief_decision_callback is not None and search._native_actor_submit is None:
+                raise RuntimeError("belief decision collection requires actor-only PolyEnv from integrations/README.md")
             reply = None
             if turn_reply is not None:
                 from ..evaluation.turn_reply import MCTSTurnReply
@@ -2459,8 +2473,8 @@ def evaluate_matches_pool(
                     | ((agent_ids == 1) & bool(model_b_uses_mcts))
                 )
                 raw_policy = raw_value = None
-                accepted_worlds = [] if reply is not None else None
-                if decision_callback is not None:
+                accepted_worlds = [] if reply is not None or belief_decision_callback is not None else None
+                if decision_callback is not None or belief_decision_callback is not None:
                     raw_policy, raw_value = search.direct_policy_value(request, np.flatnonzero(active))
                 try:
                     if raw_only:
@@ -2479,7 +2493,7 @@ def evaluate_matches_pool(
                             recovery_cycles=belief_recovery_cycles,
                             **(
                                 {"direct_policy": raw_policy, "direct_value": raw_value}
-                                if decision_callback is not None else {}
+                                if raw_policy is not None else {}
                             ),
                             **(
                                 {"on_submitted_beliefs": accepted_worlds.append}
@@ -2595,6 +2609,24 @@ def evaluate_matches_pool(
                 actions[active_rows] = np.asarray(root["action_id"], dtype=np.int32)[
                     active_rows, action_rows[active_rows]
                 ]
+                if belief_decision_callback is not None and accepted_worlds:
+                    visits = np.asarray(root["visit_count"])
+                    for row in np.flatnonzero(mcts_mask):
+                        if visits[row, action_rows[row]] <= 0:
+                            continue
+                        legal = np.flatnonzero(request["action_mask"][row])
+                        raw_column = legal[raw_policy[row, legal].argmax()]
+                        raw_action = int(request["action_id"][row, raw_column])
+                        search_action = int(actions[row])
+                        if raw_action != search_action:
+                            context = {
+                                "map_seed": int(seeds[row]), "game_index": int(indices[row]),
+                                "seat": int(request["to_play"][row]), "move": int(moves[row]),
+                            }
+                            belief_decision_callback(
+                                context, request, int(row), raw_action, search_action,
+                                accepted_worlds[-1][row],
+                            )
                 if action_callback is not None:
                     action_callback(indices, request, actions)
                 if decision_callback is not None:

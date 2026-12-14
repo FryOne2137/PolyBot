@@ -149,6 +149,85 @@ def run_paired_pool_arm(model_a, model_b, training, mcts, map_seeds, **pool_opti
     return report, rows
 
 
+def evaluate_mcts_budget(
+    model_a, model_b, training, mcts, map_seeds, *,
+    leaf_value_scale=1.0,
+    opponent_leaf_value_scale=None,
+    budgets=((32, 4), (32, 2), (64, 4)),
+    **pool_options,
+):
+    """Measure native MCTS budgets on identical boards against a frozen raw opponent.
+
+    The budget is the total simulations split across particles. A terminal
+    pair counts only if both policies finish both seats on that map. The
+    common terminal results additionally require every tested budget to finish
+    both seats, so their gains are comparable on the same board subset.
+    """
+    schedule = _map_schedule(map_seeds)
+    if not 0 <= leaf_value_scale <= 1:
+        raise ValueError("the leaf value scale must be in [0, 1]")
+    if opponent_leaf_value_scale is not None and opponent_leaf_value_scale != leaf_value_scale:
+        raise ValueError("the budget benchmark requires the same leaf value scale for both players")
+    budgets = tuple(dict.fromkeys(budgets))
+    if not budgets or any(not 1 <= particles <= simulations for simulations, particles in budgets):
+        raise ValueError("each budget requires positive simulations and at most one particle per simulation")
+
+    label = pool_options.pop("model_a_label", "model A")
+    options = dict(
+        pool_options,
+        leaf_value_scale=leaf_value_scale,
+        opponent_leaf_value_scale=leaf_value_scale,
+    )
+    raw, raw_games = run_paired_pool_arm(
+        model_a, model_b, training, mcts, schedule,
+        **{**options, "model_a_label": f"{label} raw control", "model_a_uses_mcts": False},
+    )
+    arms, comparisons, arm_games, budget_settings = {}, {}, {}, {}
+    for simulations, particles in budgets:
+        name = f"mcts_{simulations}_{particles}"
+        budget = replace(mcts, simulations=simulations, particles=particles)
+        arm, games = run_paired_pool_arm(
+            model_a, model_b, training, budget, schedule,
+            **{**options, "model_a_label": f"{label} {simulations}/{particles}", "model_a_uses_mcts": True},
+        )
+        arms[name], arm_games[name] = arm, games
+        budget_settings[name] = {"total_simulations": simulations, "particles": particles}
+        comparison = paired_search_gain(
+            schedule, raw, arm, raw_games, games, candidate_name=name,
+        )
+        comparison["elapsed_seconds_over_raw"] = (
+            arm["elapsed_seconds"] - raw["elapsed_seconds"] if comparison["valid"] else None
+        )
+        comparison["elapsed_ratio_vs_raw"] = (
+            arm["elapsed_seconds"] / raw["elapsed_seconds"]
+            if comparison["valid"] and raw["elapsed_seconds"] > 0 else None
+        )
+        comparisons[name] = comparison
+
+    valid = all(comparison["valid"] for comparison in comparisons.values())
+    common_terminal_seeds = []
+    if valid:
+        truncated_seeds = {
+            int(game["map_seed"])
+            for games in (raw_games, *arm_games.values()) for game in games if game["truncated"]
+        }
+        common_terminal_seeds = [seed for seed in schedule if seed not in truncated_seeds]
+    common_terminal_set = set(common_terminal_seeds)
+    for comparison in comparisons.values():
+        gains = [pair["gain"] for pair in comparison["paired_maps"] if pair["map_seed"] in common_terminal_set]
+        comparison["common_terminal_score_gain"] = sum(gains) / len(gains) if gains else None
+
+    return {
+        "valid": valid,
+        "map_seeds": list(schedule),
+        "raw": raw,
+        "arms": arms,
+        "comparisons_vs_raw": comparisons,
+        "common_terminal_map_seeds": common_terminal_seeds,
+        "configuration": {"budgets": budget_settings, "leaf_value_scale": leaf_value_scale},
+    }
+
+
 def _turn_plan_diagnostic_capture(turn_plan, diagnostics, pool_options):
     from .turn_plan_diagnostics import TurnPlanDiagnosticCollector
 

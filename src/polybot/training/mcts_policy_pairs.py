@@ -1,0 +1,265 @@
+"""Distil native MCTS moves supported by matched terminal continuations."""
+
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+
+from ..data.polyenv_features import bounded_visible_events, global_features_from_obs, native_global_features
+from ..evaluation.turn_reply import PublicGameMirrors
+from ..planning.turn_plan import TurnPlanLeaf
+from ..planning.turn_reply import _outcome
+from .belief_recovery import random_stream_seed
+from .flat_experiments import isolated_rng
+from .mcts_value_replay import _map_seeds
+from .routed_self_play_pool import evaluate_matches_pool
+from .turn_plan_policy import TurnPlanPolicyTarget, encode_policy_target
+from .turn_plan_value import _rollout_values
+
+
+@dataclass(frozen=True)
+class _Pair:
+    # Map, scheduled game, acting seat and number of actions already played.
+    key: tuple[int, int, int, int]
+    raw_action: int
+    search_action: int
+    target: TurnPlanPolicyTarget
+    hypotheses: tuple[tuple[TurnPlanLeaf, TurnPlanLeaf], ...]
+
+
+def _play_first_action(source, tokens, player, action, legal):
+    world = source.make_belief_env(tokens, perspective=player)
+    if world.is_done() or not np.array_equal(world.legal_action_ids_fast(), legal):
+        raise ValueError("detached MCTS root has a different legal action list")
+    valid, done, _, winner, _ = world.step_fast(action)
+    if not valid:
+        raise ValueError("detached MCTS root rejected its public legal action")
+    return world, _outcome(winner, player) if done else None
+
+
+def _branch(source, tokens, player, action, legal, journal):
+    def replay():
+        return _play_first_action(source, tokens, player, action, legal)
+
+    world, terminal = replay()
+
+    def make_world():
+        return replay()[0]
+
+    return TurnPlanLeaf(world, None, terminal, journal, make_world, actions_taken=1)
+
+
+class _PairCollector(PublicGameMirrors):
+    def __init__(self, candidate, training, seeds, history, settings, game_offset):
+        super().__init__(training, seeds, history)
+        self.candidate = candidate
+        self.settings = settings
+        self.game_offset = game_offset
+        self.samples: list[dict[int, _Pair]] = [{} for _ in seeds]
+        self.seen = Counter()
+        self.rngs = [np.random.default_rng(random_stream_seed(training.seed, int(seed), game_offset + row))
+                     for row, seed in enumerate(seeds)]
+        self.counts = Counter()
+
+    @property
+    def pairs(self):
+        return sorted((pair for sample in self.samples for pair in sample.values()), key=lambda pair: pair.key)
+
+    def advance(self, indices, _request, actions):
+        playing = actions >= 0
+        global_actions = np.full(len(self.seeds), -1, dtype=np.int32)
+        active = np.zeros(len(self.seeds), dtype=bool)
+        global_actions[indices[playing]] = actions[playing]
+        active[indices[playing]] = True
+        self._advance_mirrors(global_actions, active)
+
+    def capture(self, context, request, row, raw_action, search_action, completed_maps):
+        self.counts["search_disagreements"] += 1
+        index, player = int(context["game_index"]), int(context["seat"])
+        self.seen[index] += 1
+        count = self.seen[index]
+        capacity = self.settings.positions_per_game
+        # A reservoir can revisit the sample after the opening, while later
+        # candidates only require reconstruction with probability K / count.
+        slot = count - 1 if count <= capacity else int(self.rngs[index].integers(count))
+        if slot >= capacity:
+            self.counts["reservoir_skipped"] += 1
+            return
+        self.counts["capture_attempts"] += 1
+        source = self._source(index)
+        if source is None or int(source.current_player()) != player:
+            self.counts["mirror_mismatches"] += 1
+            return
+        legal = request["action_id"][row, request["action_mask"][row].astype(bool)]
+        packet = source.model_request_numpy()
+        native_row = {name: values[row:row + 1] for name, values in request.items()}
+        globals_ = native_global_features(native_row, self.training.map_size, self.training.map_type)[0]
+        if not (
+            np.array_equal(packet["map_tokens"], request["map_tokens"][row])
+            and np.array_equal(packet["actions"]["action_id"], legal)
+            and np.array_equal(global_features_from_obs(packet["obs"]), globals_)
+        ):
+            self.counts["mirror_mismatches"] += 1
+            return
+        if raw_action == search_action or raw_action not in legal or search_action not in legal:
+            raise RuntimeError("MCTS policy pair requires two different public legal actions")
+
+        # Freeze the source before the real game advances. It is only used to
+        # build actor-scoped hypotheses; decisions and labels use detached games.
+        frozen = source.clone()
+        journal = bounded_visible_events(source, self.history)
+        hypotheses, seen = [], set()
+        for tokens in completed_maps:
+            tokens = np.array(tokens, dtype=np.int32, order="C", copy=True)
+            identity = tokens.tobytes()
+            if identity in seen:
+                self.counts["duplicate_hypotheses"] += 1
+                continue
+            seen.add(identity)
+            try:
+                hypothesis = tuple(_branch(frozen, tokens, player, action, legal, journal)
+                                   for action in (raw_action, search_action))
+            except ValueError:
+                self.counts["rejected_hypotheses"] += 1
+                continue
+            hypotheses.append(hypothesis)
+            if len(hypotheses) == self.settings.hypotheses:
+                break
+        if not hypotheses:
+            self.counts["unavailable_pairs"] += 1
+            return
+        # Encode on the live public packet, independent of which particle won.
+        target = encode_policy_target(self.candidate, self.training, request, row, search_action)
+        key = (int(context["map_seed"]), self.game_offset + index, player, int(context["move"]))
+        self.counts["reservoir_replacements"] += int(slot in self.samples[index])
+        self.samples[index][slot] = _Pair(key, int(raw_action), int(search_action), target, tuple(hypotheses))
+
+
+def _paired_results(pairs, outcomes, repeats, minimum_paired_repeats):
+    examples, report = [], []
+    for pair in pairs:
+        gains_by_hypothesis, outcomes_by_hypothesis = [], []
+        for particle in range(len(pair.hypotheses)):
+            key = (*pair.key, particle)
+            scores = [
+                [outcomes.get((key, branch, repeat)) for branch in range(2)]
+                for repeat in range(repeats)
+            ]
+            gains = [search - raw for raw, search in scores if raw is not None and search is not None]
+            gains_by_hypothesis.append(gains)
+            outcomes_by_hypothesis.append(scores)
+        gains = [gain for group in gains_by_hypothesis for gain in group]
+        wins = sum(gain > 0 for gain in gains)
+        losses = sum(gain < 0 for gain in gains)
+        if len(gains) < minimum_paired_repeats or not all(gains_by_hypothesis):
+            reason = "insufficient_complete_rollouts"
+        elif wins < 2 or wins <= losses or sum(gains) <= 0 or any(sum(group) < 0 for group in gains_by_hypothesis):
+            reason = "search_advantage_unconfirmed"
+        else:
+            reason = "search_advantage_confirmed"
+            examples.append(pair.target)
+        report.append({
+            "map_seed": pair.key[0], "game_index": pair.key[1], "seat": pair.key[2], "move": pair.key[3],
+            "raw_action_id": pair.raw_action, "mcts_action_id": pair.search_action,
+            "terminal_scores_by_hypothesis": outcomes_by_hypothesis,
+            "completed_repeats": len(gains), "mcts_better_repeats": wins, "raw_better_repeats": losses,
+            "mean_wdl_gain": float(np.mean(gains)) if gains else None, "reason": reason,
+        })
+    return examples, report
+
+
+def collect_mcts_policy_pairs(candidate, opponent, training, mcts, maps, *, settings, pool_options):
+    """Label disagreements on fresh training maps with both seats represented.
+
+    Each continuation uses the same accepted world and random stream per seat
+    for raw and search. Only complete paired outcomes from the acting seat's
+    perspective can support a policy target.
+    """
+    maps = tuple(maps)
+    if not maps or len(_map_seeds(maps)) != len(maps) or len(training.player_tribes) != 2:
+        raise ValueError("MCTS policy collection requires distinct paired maps and two players")
+    if (settings.positions_per_game < 1 or settings.hypotheses < 1 or settings.rollout_repeats < 1
+            or settings.rollout_max_actions < 1 or not np.isfinite(settings.rollout_temperature)
+            or settings.rollout_temperature <= 0 or not 2 <= settings.minimum_paired_repeats
+            <= settings.hypotheses * settings.rollout_repeats):
+        raise ValueError("invalid MCTS policy rollout budget")
+    seeds = [int(seed) for seed in maps for _ in range(2)]
+    options = dict(pool_options)
+    num_envs = options.pop("num_envs", 8)
+    batch_size = int(options.setdefault("max_envs", num_envs))
+    history = int(options.get("visible_action_history", 0))
+    if batch_size < 2 or history < 0:
+        raise ValueError("MCTS policy collection requires at least two slots and nonnegative history")
+    options.update(
+        replace_failed_pairs=False, model_a_uses_mcts=True, model_b_uses_mcts=False,
+        model_a_label="policy teacher", model_b_label="raw opponent", game_callback=None, decision_callback=None,
+        turn_reply=None,
+        turn_plan=None, plan_pair_callback=None, plan_move_callback=None, plan_diagnostic_callback=None,
+    )
+    pairs, chunks, counts = [], [], Counter()
+    chunk_size = batch_size - batch_size % 2
+    modes = candidate.training, opponent.training
+    try:
+        candidate.eval()
+        opponent.eval()
+        with isolated_rng(), torch.no_grad():
+            for start in range(0, len(seeds), chunk_size):
+                schedule = seeds[start:start + chunk_size]
+                collector = _PairCollector(candidate, training, schedule, history, settings, start)
+                options.update(map_seeds=schedule, action_callback=collector.advance,
+                               belief_decision_callback=collector.capture)
+                arena = evaluate_matches_pool(candidate, opponent, training, mcts, len(schedule), **options)
+                completed = int(arena.get("completed_games", 0))
+                valid = bool(arena.get("valid")) and completed == len(schedule)
+                captured = collector.pairs
+                chunks.append({
+                    "valid": valid, "map_seeds": schedule[::2], "planned_games": len(schedule),
+                    "completed_games": completed, "truncated_games": arena.get("truncated_games"),
+                    "invalid_reason": None if valid else arena.get("invalid_reason", "incomplete collection"),
+                    "belief_failure_details": arena.get("belief_failure_details"),
+                    "captured_pairs": len(captured),
+                })
+                counts.update(collector.counts)
+                if valid:
+                    pairs.extend(captured)
+                else:
+                    counts["discarded_pairs"] += len(captured)
+            outcomes, jobs = {}, []
+            for pair in pairs:
+                for particle, branches in enumerate(pair.hypotheses):
+                    # The particle index gives independent paired RNG streams
+                    # and makes _rollout_values validate the first replay of
+                    # every branch, including hypotheses after the first.
+                    key = (*pair.key, particle)
+                    for repeat in range(settings.rollout_repeats):
+                        for branch, leaf in enumerate(branches):
+                            if leaf.terminal is None:
+                                jobs.append((key, branch, repeat, leaf))
+                            else:
+                                outcomes[key, branch, repeat] = leaf.terminal
+            if jobs:
+                outcomes.update(_rollout_values(
+                    (candidate, opponent), jobs, seed=training.seed, history=history,
+                    temperature=settings.rollout_temperature, max_actions=settings.rollout_max_actions,
+                    batch_size=batch_size, match_max_moves=training.max_moves,
+                    description="label MCTS policy disagreements",
+                ))
+    finally:
+        candidate.train(modes[0])
+        opponent.train(modes[1])
+
+    examples, labels = _paired_results(
+        pairs, outcomes, settings.rollout_repeats, settings.minimum_paired_repeats,
+    )
+    valid = any(chunk["valid"] for chunk in chunks)
+    return examples, {
+        "valid": valid,
+        "reason": ("collection_invalid" if not valid else "collected" if examples else "no_supported_search_moves"),
+        "map_seeds": list(map(int, maps)), "arena_chunks": chunks, "captured_pairs": len(pairs),
+        "target_map_seeds": [row["map_seed"] for row in labels if row["reason"] == "search_advantage_confirmed"],
+        "targets": len(examples), "completed_paired_repeats": sum(row["completed_repeats"] for row in labels),
+        "counts": dict(counts), "pairs": labels,
+    }

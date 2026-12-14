@@ -1,0 +1,114 @@
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+from polybot.config import MCTSConfig, TrainingConfig
+from polybot.training import mcts_policy_pairs as policy
+from polybot.training.turn_plan_policy import TurnPlanPolicyTarget
+
+
+def _target():
+    return TurnPlanPolicyTarget(torch.zeros(2, 4), torch.tensor([0.75, 0.25]), 1)
+
+
+def test_policy_pairs_reject_incomplete_and_conflicting_evidence():
+    target = _target()
+    pair = policy._Pair((91, 1, 1, 15), 10, 11, target, ((None, None), (None, None)))
+    outcomes = {}
+    for particle in range(2):
+        key = (*pair.key, particle)
+        for repeat in range(2):
+            outcomes[key, 0, repeat] = -1
+            outcomes[key, 1, repeat] = 1
+    examples, report = policy._paired_results([pair], outcomes, 2, 2)
+    assert examples == [target]
+    assert report[0]["completed_repeats"] == 4
+    assert report[0]["mean_wdl_gain"] == 2
+
+    key = (*pair.key, 1)
+    outcomes[key, 0, 0] = 1
+    outcomes[key, 1, 0] = -1
+    del outcomes[key, 1, 1]
+    examples, report = policy._paired_results([pair], outcomes, 2, 2)
+    assert not examples
+    assert report[0]["reason"] == "search_advantage_unconfirmed"
+    assert report[0]["terminal_scores_by_hypothesis"][1][1] == [-1, None]
+    del outcomes[key, 1, 0]
+    examples, report = policy._paired_results([pair], outcomes, 2, 2)
+    assert not examples
+    assert report[0]["reason"] == "insufficient_complete_rollouts"
+
+
+def test_policy_collection_keeps_other_chunks_and_pairs_seeds_with_each_hypothesis(monkeypatch):
+    candidate, opponent = torch.nn.Linear(4, 1), torch.nn.Linear(4, 1).eval()
+    settings = SimpleNamespace(positions_per_game=1, hypotheses=2, rollout_repeats=2, rollout_max_actions=20,
+                               rollout_temperature=0.5, minimum_paired_repeats=2)
+    target = _target()
+    leaf = SimpleNamespace(terminal=None)
+    stored = []
+
+    def capture(self, context, *args):
+        seed, offset = context["map_seed"], self.game_offset
+        pair = policy._Pair((seed, offset, 0, 3), 10, 11, target, ((leaf, leaf), (leaf, leaf)))
+        self.samples[0][0] = pair
+        stored.append(pair)
+
+    def play(a, b, training, mcts, games, **kwargs):
+        assert not a.training and not b.training
+        seed = kwargs["map_seeds"][0]
+        assert kwargs["map_seeds"] == [seed, seed]
+        assert kwargs["model_a_uses_mcts"] and not kwargs["model_b_uses_mcts"]
+        assert not kwargs["replace_failed_pairs"]
+        assert kwargs["leaf_value_scale"] == 0.25
+        kwargs["belief_decision_callback"]({"map_seed": seed})
+        if seed == 91:
+            return {"valid": False, "invalid_reason": "belief recovery failed", "completed_games": 0}
+        return {"valid": True, "completed_games": games}
+
+    def rollout(models, jobs, **kwargs):
+        assert [(key, branch, repeat) for key, branch, repeat, _ in jobs] == [
+            ((*stored[1].key, particle), branch, repeat)
+            for particle in range(2) for repeat in range(2) for branch in range(2)
+        ]
+        return {(key, branch, repeat): 1 if branch == 1 else -1 for key, branch, repeat, _ in jobs}
+
+    monkeypatch.setattr(policy._PairCollector, "capture", capture)
+    monkeypatch.setattr(policy, "evaluate_matches_pool", play)
+    monkeypatch.setattr(policy, "_rollout_values", rollout)
+    examples, report = policy.collect_mcts_policy_pairs(
+        candidate, opponent, TrainingConfig(), MCTSConfig(), [91, 92], settings=settings,
+        pool_options={"max_envs": 2, "leaf_value_scale": 0.25},
+    )
+    assert examples == [target]
+    assert report["valid"] and report["target_map_seeds"] == [92]
+    assert report["arena_chunks"][0]["invalid_reason"] == "belief recovery failed"
+    assert report["counts"]["discarded_pairs"] == 1
+    assert candidate.training and not opponent.training
+
+
+def test_reservoir_replaces_opening_example_and_preserves_it_after_failed_capture(monkeypatch):
+    legal = np.array([10, 11], dtype=np.int32)
+    tiles = np.zeros((1, 24), dtype=np.int32)
+    public = {"action_id": legal[None], "action_mask": np.ones((1, 2), bool), "map_tokens": tiles[None]}
+    source = SimpleNamespace(
+        current_player=lambda: 0,
+        model_request_numpy=lambda: {"actions": {"action_id": legal}, "map_tokens": tiles, "obs": {}},
+        clone=lambda: None,
+    )
+    monkeypatch.setattr(policy._PairCollector, "_source", lambda *args: source)
+    monkeypatch.setattr(policy, "native_global_features", lambda *args: [[]])
+    monkeypatch.setattr(policy, "global_features_from_obs", lambda *args: [])
+    monkeypatch.setattr(policy, "encode_policy_target", lambda *args: _target())
+    monkeypatch.setattr(policy, "_branch", lambda *args: None)
+    settings = SimpleNamespace(positions_per_game=1, hypotheses=1)
+    collector = policy._PairCollector(None, TrainingConfig(), [91], 0, settings, 0)
+    collector.rngs[0] = SimpleNamespace(integers=lambda count: 0)
+    context = {"game_index": 0, "seat": 0, "map_seed": 91}
+
+    for move in (1, 100):
+        collector.capture({**context, "move": move}, public, 0, 10, 11, [tiles])
+    assert [pair.key[-1] for pair in collector.pairs] == [100]
+    assert collector.counts["reservoir_replacements"] == 1
+    collector.capture({**context, "move": 150}, public, 0, 10, 11, [])
+    assert [pair.key[-1] for pair in collector.pairs] == [100]

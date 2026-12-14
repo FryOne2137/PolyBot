@@ -3,6 +3,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from polybot.config import MCTSConfig
 from polybot.evaluation import mcts_benchmark
 from polybot.planning.turn_reply import TurnReplyConfig
 
@@ -57,6 +58,81 @@ def test_benchmark_uses_same_schedule_opponent_and_no_replacements(monkeypatch):
         {"model_a_uses_mcts": False, "model_b_uses_mcts": False, "map_seeds": (17, 17, 23, 23), "replace_failed_pairs": False},
         {"model_b_uses_mcts": False, "map_seeds": (17, 17, 23, 23), "replace_failed_pairs": False},
     ]
+
+
+def test_native_budget_benchmark_compares_fixed_arms_with_paired_terminal_gains(monkeypatch):
+    calls = []
+
+    def run(model_a, model_b, training, mcts, games, *, game_callback, **options):
+        calls.append((mcts.simulations, mcts.particles, games, options))
+        for index, seed in enumerate(options["map_seeds"]):
+            truncated = mcts.particles == 4 and mcts.simulations == 32 and index == 0
+            score = 0.5
+            if options["model_a_uses_mcts"] and not truncated:
+                score = 1.0 if seed == 23 else 0.0
+            game_callback(_game(seed, index % 2, score, truncated=truncated))
+        return {"valid": True}
+
+    monkeypatch.setattr(mcts_benchmark, "evaluate_matches_pool", run)
+    clock = iter((0, 3, 5, 11, 12, 21, 22, 34))
+    monkeypatch.setattr(mcts_benchmark, "perf_counter", lambda: next(clock))
+    report = mcts_benchmark.evaluate_mcts_budget(
+        None, None, None, MCTSConfig(simulations=7, particles=1), (17, 23), leaf_value_scale=0.25,
+    )
+
+    assert report["valid"]
+    assert [(simulations, particles) for simulations, particles, _, _ in calls] == [
+        (7, 1), (32, 4), (32, 2), (64, 4),
+    ]
+    assert [options["model_a_uses_mcts"] for *_, options in calls] == [False, True, True, True]
+    for _, _, games, options in calls:
+        assert games == 4
+        assert options["map_seeds"] == (17, 17, 23, 23)
+        assert options["model_b_uses_mcts"] is options["replace_failed_pairs"] is False
+        assert options["leaf_value_scale"] == options["opponent_leaf_value_scale"] == 0.25
+    assert report["arms"]["mcts_32_4"]["terminal_games"] == 3
+    assert report["comparisons_vs_raw"]["mcts_32_4"]["score_gain"] == 0.125
+    assert report["comparisons_vs_raw"]["mcts_32_4"]["terminal_paired_maps"] == 1
+    assert report["comparisons_vs_raw"]["mcts_32_4"]["terminal_score_gain"] == 0.5
+    assert report["comparisons_vs_raw"]["mcts_32_2"]["terminal_paired_maps"] == 2
+    assert report["comparisons_vs_raw"]["mcts_32_2"]["terminal_score_gain"] == 0.0
+    assert report["common_terminal_map_seeds"] == [23]
+    for comparison in report["comparisons_vs_raw"].values():
+        assert comparison["common_terminal_score_gain"] == 0.5
+    assert report["comparisons_vs_raw"]["mcts_64_4"]["elapsed_ratio_vs_raw"] == 4.0
+
+
+def test_native_budget_benchmark_retains_valid_comparison_if_one_budget_fails(monkeypatch):
+    calls = []
+
+    def run(model_a, model_b, training, mcts, games, *, game_callback, **options):
+        calls.append(mcts.simulations)
+        if mcts.simulations == 2:
+            return {"valid": False, "invalid_reason": "belief recovery failed"}
+        for index, seed in enumerate(options["map_seeds"]):
+            game_callback(_game(seed, index % 2, 0.5))
+        return {"valid": True}
+
+    monkeypatch.setattr(mcts_benchmark, "evaluate_matches_pool", run)
+    report = mcts_benchmark.evaluate_mcts_budget(
+        None, None, None, MCTSConfig(), (17,),
+        budgets=((2, 1), (2, 1), (4, 1)),
+    )
+
+    assert calls == [128, 2, 4]
+    assert not report["valid"]
+    assert report["common_terminal_map_seeds"] == []
+    assert report["comparisons_vs_raw"]["mcts_2_1"]["invalid_reason"] == "belief recovery failed"
+    assert report["comparisons_vs_raw"]["mcts_2_1"]["terminal_score_gain"] is None
+    assert report["comparisons_vs_raw"]["mcts_2_1"]["elapsed_ratio_vs_raw"] is None
+    assert report["comparisons_vs_raw"]["mcts_4_1"]["terminal_score_gain"] == 0.0
+
+
+def test_native_budget_benchmark_rejects_differing_leaf_scales():
+    with pytest.raises(ValueError, match="same leaf value scale"):
+        mcts_benchmark.evaluate_mcts_budget(
+            None, None, None, MCTSConfig(), (17,), leaf_value_scale=0.0, opponent_leaf_value_scale=1.0,
+        )
 
 
 def test_turn_reply_benchmark_changes_only_candidate_search(monkeypatch):

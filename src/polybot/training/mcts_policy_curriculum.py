@@ -1,0 +1,227 @@
+"""Fit the policy scorer from outcome-checked native MCTS moves."""
+
+from __future__ import annotations
+
+from contextlib import closing
+from copy import deepcopy
+from dataclasses import dataclass, replace
+from io import BytesIO
+import sqlite3
+
+import numpy as np
+import torch
+
+from ..evaluation.mcts_benchmark import paired_search_gain, run_paired_pool_arm
+from ..infrastructure.model_io import save_model
+from .flat_experiments import model_fingerprint
+from .mcts_policy_pairs import collect_mcts_policy_pairs
+from .mcts_value_stage import _fingerprint, _fresh_map_seed
+from .mcts_value_stage_arena import _paired_comparison
+from .turn_plan_policy import TurnPlanPolicyTarget, fit_turn_plan_policy
+
+
+@dataclass(frozen=True)
+class MCTSPolicyCurriculum:
+    collection_maps: int = 12
+    arena_maps: int = 16
+    minimum_arena_maps: int = 12
+    positions_per_game: int = 3
+    hypotheses: int = 2
+    rollout_repeats: int = 3
+    rollout_temperature: float = 0.5
+    rollout_max_actions: int = 1600
+    minimum_paired_repeats: int = 3
+    minimum_positive_positions: int = 12
+    policy_updates: int = 96
+    policy_learning_rate: float = 0.0001
+    policy_anchor_weight: float = 0.75
+    minimum_gain: float = 0.02
+
+    def __post_init__(self):
+        if self.collection_maps < 2 or not 2 <= self.minimum_arena_maps <= self.arena_maps:
+            raise ValueError("invalid native MCTS collection or arena map budget")
+        if min(self.positions_per_game, self.hypotheses, self.rollout_repeats, self.rollout_max_actions,
+               self.minimum_positive_positions, self.policy_updates) < 1:
+            raise ValueError("native MCTS policy and rollout budgets must be positive")
+        if not 2 <= self.minimum_paired_repeats <= self.hypotheses * self.rollout_repeats:
+            raise ValueError("paired continuation budget cannot meet the label threshold")
+        if not np.isfinite(self.rollout_temperature) or self.rollout_temperature <= 0:
+            raise ValueError("rollout temperature must be finite and positive")
+        if not np.isfinite(self.policy_learning_rate) or self.policy_learning_rate <= 0:
+            raise ValueError("policy learning rate must be finite and positive")
+        if not 0 <= self.policy_anchor_weight < 1 or not 0 <= self.minimum_gain < 1:
+            raise ValueError("invalid policy anchor weight or admission margin")
+
+
+def _reserve_maps(path, seed, evaluation_seed, settings):
+    with closing(sqlite3.connect(path, timeout=30)) as database, database:
+        database.execute("CREATE TABLE IF NOT EXISTS maps (seed INTEGER PRIMARY KEY, split TEXT NOT NULL)")
+        database.execute("BEGIN IMMEDIATE")
+        reserved = {seed for (seed,) in database.execute("SELECT seed FROM maps")}
+        schedules = {}
+        for split, preferred, count in (
+            ("mcts_policy_train", seed, settings.collection_maps),
+            ("mcts_policy_arena", evaluation_seed, settings.arena_maps),
+        ):
+            start = _fresh_map_seed(preferred, 2 * count, reserved)
+            maps = tuple(range(start, start + count))
+            database.executemany("INSERT INTO maps VALUES (?, ?)", ((value, split) for value in maps))
+            schedules[split] = maps
+            reserved.update(maps)
+    return schedules["mcts_policy_train"], schedules["mcts_policy_arena"]
+
+
+def _policy_replay(path, identity, examples, map_seeds, training_maps, capacity=2048):
+    payloads = []
+    for seed, row in zip(map_seeds, examples, strict=True):
+        if seed not in training_maps:
+            raise ValueError("policy target does not belong to this round's collection maps")
+        with BytesIO() as data:
+            np.savez_compressed(data, actions=row.actions.numpy(), probability=row.probability.numpy(), index=row.index)
+            payloads.append((identity, int(seed), data.getvalue()))
+    with closing(sqlite3.connect(path, timeout=30)) as database, database:
+        database.execute("""
+            CREATE TABLE IF NOT EXISTS mcts_policy_targets (
+                id INTEGER PRIMARY KEY, identity TEXT NOT NULL, map_seed INTEGER NOT NULL, payload BLOB NOT NULL
+            )
+        """)
+        database.execute("CREATE INDEX IF NOT EXISTS mcts_policy_identity ON mcts_policy_targets(identity, id)")
+        database.executemany(
+            "INSERT INTO mcts_policy_targets (identity, map_seed, payload) VALUES (?, ?, ?)", payloads,
+        )
+        database.execute("""
+            DELETE FROM mcts_policy_targets WHERE identity = ? AND id <
+            (SELECT id FROM mcts_policy_targets WHERE identity = ? ORDER BY id DESC LIMIT 1 OFFSET ?)
+        """, (identity, identity, capacity - 1))
+        rows = database.execute("""
+            SELECT targets.map_seed, targets.payload FROM mcts_policy_targets AS targets
+            JOIN maps ON targets.map_seed = maps.seed
+            WHERE targets.identity = ? AND maps.split = 'mcts_policy_train'
+            ORDER BY targets.id
+        """, (identity,)).fetchall()
+    targets, maps = [], set()
+    for seed, payload in rows:
+        with np.load(BytesIO(payload), allow_pickle=False) as data:
+            targets.append(TurnPlanPolicyTarget(
+                torch.from_numpy(data["actions"]), torch.from_numpy(data["probability"]), int(data["index"]),
+            ))
+        maps.add(seed)
+    return targets, maps
+
+
+def _policy_arena(arms, maps, settings):
+    required = ("old_raw", "old_mcts", "new_raw", "new_mcts")
+    old_mcts, old_games = arms["old_mcts"]
+    new_mcts, new_games = arms["new_mcts"]
+    paired = paired_search_gain(
+        maps, old_mcts, new_mcts, old_games, new_games,
+        baseline_name="old_mcts", candidate_name="new_mcts",
+        required_arms=(arms["old_raw"], arms["new_raw"]),
+    )
+    terminal_maps = paired["terminal_map_seeds"]
+    valid = paired["valid"] and len(terminal_maps) >= max(settings.minimum_arena_maps, 0.90 * len(maps))
+    terminal_scores = {}
+    for name in required:
+        games = {(row["map_seed"], row["model_a_player"]): row["score_a"] for row in arms[name][1]}
+        terminal_scores[name] = np.asarray([
+            (games[seed, 0] + games[seed, 1]) / 2 for seed in terminal_maps
+        ])
+
+    def compare(candidate, baseline, margin):
+        result = _paired_comparison(
+            candidate - baseline, minimum_gain=margin, confidence=0.95, seed=maps[0],
+        )
+        return {**result, "passed": valid and result["passed"]}
+
+    comparisons = {
+        f"new_mcts_vs_{control}": compare(terminal_scores["new_mcts"], terminal_scores[control], settings.minimum_gain)
+        for control in ("old_mcts", "new_raw", "old_raw")
+    }
+    comparisons["new_mcts_vs_opponent"] = compare(terminal_scores["new_mcts"], 0.5, 0.0)
+    failed = [name for name, result in comparisons.items() if not result["passed"]]
+    comparisons["new_raw_vs_old_raw"] = compare(
+        terminal_scores["new_raw"], terminal_scores["old_raw"], settings.minimum_gain,
+    )
+    return {
+        "valid": valid, "passed": not failed, "terminal_maps": terminal_maps,
+        "failed_comparisons": failed,
+        "invalid_reason": (
+            None if valid else paired.get("invalid_reason", "insufficient common terminal maps")
+        ),
+        "terminal_scores": {name: float(values.mean()) if len(values) else None
+                            for name, values in terminal_scores.items()},
+        "comparisons": comparisons,
+        "arms": {name: arms[name][0] for name in required},
+        "games": {name: arms[name][1] for name in required},
+    }
+
+
+def run_mcts_policy_round(
+    candidate, opponent, training, mcts, settings, *, evaluation_seed,
+    seed_ledger, run_directory, replay_directory, replay_identity, pool_options, checkpoint_path,
+):
+    """Keep profitable search targets and evaluate the fitted policy on fresh maps."""
+    if candidate is opponent or len(training.player_tribes) != 2:
+        raise ValueError("native policy training requires a distinct frozen opponent and two players")
+    if mcts.simulations < 2:
+        raise ValueError("native policy training requires a search budget that can visit an action")
+    hypotheses = min(settings.hypotheses, max(1, mcts.particles), mcts.simulations // 2)
+    if settings.minimum_paired_repeats > hypotheses * settings.rollout_repeats:
+        raise ValueError("native search and rollout budgets cannot meet the paired repeat threshold")
+    replay_directory.mkdir(parents=True, exist_ok=True)
+    if seed_ledger.parent != replay_directory:
+        raise ValueError("policy replay and map ledger must share a directory")
+    identity = _fingerprint({**replay_identity, "candidate": model_fingerprint(candidate)})
+    collection_maps, arena_maps = _reserve_maps(seed_ledger, training.seed, evaluation_seed, settings)
+    examples, collection = collect_mcts_policy_pairs(
+        candidate, opponent, replace(training, seed=collection_maps[0]), mcts, collection_maps,
+        settings=settings, pool_options=pool_options,
+    )
+    valid = collection["valid"]
+    replay, maps = _policy_replay(
+        seed_ledger, identity, examples if valid else [],
+        collection["target_map_seeds"] if valid else [], collection_maps,
+    )
+    report = {
+        "run_directory": str(run_directory), "policy_accepted": False, "policy_checkpoint": None,
+        "collection_maps": list(collection_maps), "arena_maps": list(arena_maps), "collection": collection,
+        "replay_targets": len(replay), "replay_maps": sorted(maps), "replay_database": str(seed_ledger),
+    }
+    print(f"native policy collection | new={len(examples)} | replay={len(replay)} | maps={len(maps)}", flush=True)
+    if len(replay) < settings.minimum_positive_positions or len(maps) < 2:
+        report["reason"] = "insufficient_verified_moves" if valid else "collection_invalid"
+        return report
+    head, fit = fit_turn_plan_policy(
+        candidate, replay, updates=settings.policy_updates, batch_size=training.batch_size,
+        learning_rate=settings.policy_learning_rate, seed=collection_maps[0], anchor_weight=settings.policy_anchor_weight,
+    )
+    report["policy_fit"] = fit
+    if head is None:
+        report["reason"] = fit["reason"]
+        return report
+
+    def play(label, search):
+        return run_paired_pool_arm(
+            candidate, opponent, replace(training, seed=arena_maps[0]), mcts, arena_maps,
+            **pool_options, model_a_uses_mcts=search, model_a_label=label,
+        )
+
+    arms = {"old_raw": play("incumbent raw", False), "old_mcts": play("incumbent MCTS", True)}
+    original = deepcopy(candidate.shared_action_policy.state_dict())
+    keep = False
+    try:
+        candidate.shared_action_policy.load_state_dict(head)
+        arms["new_raw"] = play("fitted raw", False)
+        arms["new_mcts"] = play("fitted MCTS", True)
+        arena = _policy_arena(arms, arena_maps, settings)
+        report["policy_arena"] = arena
+        if arena["passed"]:
+            save_model(checkpoint_path, candidate, candidate.config)
+            report.update(policy_accepted=True, policy_checkpoint=str(checkpoint_path), reason="arena_passed")
+            keep = True
+        else:
+            report["reason"] = "gameplay_gain_not_confirmed" if arena["valid"] else "arena_invalid"
+    finally:
+        if not keep:
+            candidate.shared_action_policy.load_state_dict(original)
+    return report

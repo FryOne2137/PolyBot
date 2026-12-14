@@ -1,0 +1,194 @@
+"""Distil a native MCTS decision only after paired terminal continuations verify it."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, replace
+from pathlib import Path
+from uuid import uuid4
+
+from _bootstrap import add_local_source_root
+
+add_local_source_root()
+
+import torch
+
+from polybot.config import MCTSConfig
+from polybot.infrastructure.device import select_device
+from polybot.infrastructure.model_io import load_model
+from polybot.training.cli import (
+    add_environment_options,
+    add_run_options,
+    print_summary,
+    training_config_from_args,
+    training_run_from_args,
+)
+from polybot.training.flat_experiments import model_fingerprint
+from polybot.training.mcts_policy_curriculum import MCTSPolicyCurriculum, run_mcts_policy_round
+from polybot.training.mcts_value_replay import value_replay_identity
+
+
+def _arguments(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
+    defaults = MCTSPolicyCurriculum()
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_environment_options(parser)
+    add_run_options(parser)
+    parser.set_defaults(max_moves=1600)
+    parser.add_argument("--model-in", type=Path, required=True, help="Current incumbent model checkpoint")
+    parser.add_argument("--opponent", type=Path, required=True, help="Frozen raw opponent checkpoint")
+    parser.add_argument("--checkpoint-dir", type=Path, required=True)
+    parser.add_argument("--checkpoint-prefix", default="mcts-policy")
+    parser.add_argument("--replay-dir", type=Path, required=True, help="Keep this directory when resuming an incumbent")
+    parser.add_argument("--rounds", type=int, default=1)
+    parser.add_argument("--evaluation-seed", type=int, required=True)
+    parser.add_argument("--collection-maps", type=int, default=defaults.collection_maps)
+    parser.add_argument("--arena-maps", type=int, default=defaults.arena_maps)
+    parser.add_argument("--minimum-arena-maps", type=int, default=defaults.minimum_arena_maps)
+    parser.add_argument("--positions-per-game", type=int, default=defaults.positions_per_game)
+    parser.add_argument("--hypotheses", type=int, default=defaults.hypotheses, help="Belief worlds per verified decision")
+    parser.add_argument("--rollout-repeats", type=int, default=defaults.rollout_repeats)
+    parser.add_argument("--rollout-temperature", type=float, default=defaults.rollout_temperature)
+    parser.add_argument("--rollout-max-actions", type=int, default=defaults.rollout_max_actions)
+    parser.add_argument("--minimum-paired-repeats", type=int, default=defaults.minimum_paired_repeats)
+    parser.add_argument("--minimum-positive-positions", type=int, default=defaults.minimum_positive_positions)
+    parser.add_argument("--policy-updates", type=int, default=defaults.policy_updates)
+    parser.add_argument("--policy-learning-rate", type=float, default=defaults.policy_learning_rate)
+    parser.add_argument("--policy-anchor-weight", type=float, default=defaults.policy_anchor_weight)
+    parser.add_argument("--minimum-gain", type=float, default=defaults.minimum_gain)
+    parser.add_argument("--simulations", type=int, default=32)
+    parser.add_argument("--particles", type=int, default=4)
+    parser.add_argument("--search-top-actions", type=int, default=0)
+    parser.add_argument("--value-scale", type=float, default=0.25, help="Same neural leaf scale for both players")
+    parser.add_argument("--belief-particle-temperature", type=float, default=0.15)
+    parser.add_argument("--belief-action-mode", choices=("strict", "root_shield"), default="root_shield")
+    parser.add_argument("--belief-retries", type=int, default=4)
+    parser.add_argument("--belief-recovery-cycles", type=int, default=2)
+    parser.add_argument("--num-envs", type=int, default=4)
+    parser.add_argument("--num-threads", type=int, default=4)
+    parser.add_argument("--max-pending-leaves", type=int, default=4)
+    parser.add_argument("--visible-action-history", type=int, default=32)
+    parser.add_argument("--mcts-max-actions", type=int, default=1024)
+    args = parser.parse_args(argv)
+    if (args.rounds < 1 or args.num_envs < 2 or args.simulations < 2 or args.belief_retries < 0
+            or args.search_top_actions < 0 or not 0 <= args.visible_action_history <= 1024
+            or min(args.num_threads, args.max_moves, args.particles, args.max_pending_leaves,
+                   args.mcts_max_actions, args.belief_recovery_cycles) < 1):
+        parser.error("require valid search budgets, positive rounds and at least two environments")
+    if not 0 < args.evaluation_seed < 2**31 or not 0 <= args.value_scale <= 1:
+        parser.error("require a positive 31-bit evaluation seed and --value-scale in [0, 1]")
+    if not args.checkpoint_prefix or Path(args.checkpoint_prefix).name != args.checkpoint_prefix:
+        parser.error("--checkpoint-prefix must be a nonempty filename prefix")
+    return parser, args
+
+
+def _log_arena(arena):
+    if not arena["valid"]:
+        print(f"MCTS policy arena | invalid | reason={arena['invalid_reason']}", flush=True)
+        return
+    scores = arena["terminal_scores"]
+    scores_text = " | ".join(f"{name}={scores[name]:.4f}" for name in ("old_raw", "old_mcts", "new_raw", "new_mcts"))
+    failed = ",".join(arena["failed_comparisons"]) or "none"
+    print(f"MCTS policy arena | maps={len(arena['terminal_maps'])} | {scores_text} | failed={failed}", flush=True)
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser, args = _arguments(argv)
+
+    try:
+        training = training_config_from_args(args)
+        settings = MCTSPolicyCurriculum(
+            collection_maps=args.collection_maps, arena_maps=args.arena_maps,
+            minimum_arena_maps=args.minimum_arena_maps, positions_per_game=args.positions_per_game,
+            hypotheses=args.hypotheses, rollout_repeats=args.rollout_repeats,
+            rollout_temperature=args.rollout_temperature, rollout_max_actions=args.rollout_max_actions,
+            minimum_paired_repeats=args.minimum_paired_repeats,
+            minimum_positive_positions=args.minimum_positive_positions, policy_updates=args.policy_updates,
+            policy_learning_rate=args.policy_learning_rate, policy_anchor_weight=args.policy_anchor_weight,
+            minimum_gain=args.minimum_gain,
+        )
+        mcts = MCTSConfig(
+            simulations=args.simulations, particles=args.particles, temperature=0.0, root_dirichlet_epsilon=0.0,
+            search_top_actions=args.search_top_actions, native_threads=args.num_threads,
+            native_max_actions=args.mcts_max_actions, belief_particle_temperature=args.belief_particle_temperature,
+        )
+    except ValueError as error:
+        parser.error(str(error))
+
+    from PolyEnv import SelfPlayPool
+
+    if not all(hasattr(SelfPlayPool, name) for name in (
+        "clear_actor_search", "submit_actor_beliefs", "step_public_into_checked",
+    )):
+        parser.error("install the current PolyEnv actor-only search support")
+    torch.set_num_threads(args.num_threads)
+    device = select_device(args.device)
+    candidate, _ = load_model(args.model_in, device)
+    opponent, _ = load_model(args.opponent, device)
+    candidate.eval()
+    opponent.eval().requires_grad_(False)
+    pool_options = {
+        "max_envs": args.num_envs,
+        "num_threads": args.num_threads,
+        "max_pending_leaves": args.max_pending_leaves,
+        "visible_action_history": args.visible_action_history,
+        "belief_retries": args.belief_retries,
+        "belief_recovery_cycles": args.belief_recovery_cycles,
+        "belief_action_mode": args.belief_action_mode,
+        "prior_scale": 0.0,
+        "leaf_value_scale": args.value_scale,
+        "opponent_leaf_value_scale": args.value_scale,
+    }
+    replay_identity = {
+        **value_replay_identity(candidate, training, visible_action_history=args.visible_action_history),
+        "feature_source": "verified_native_mcts_decision",
+        "candidate": model_fingerprint(candidate),
+        "opponent": model_fingerprint(opponent),
+        "mcts": asdict(mcts),
+        "pool": pool_options,
+        "hypotheses": settings.hypotheses,
+        "rollout_repeats": settings.rollout_repeats,
+        "rollout_temperature": settings.rollout_temperature,
+        "rollout_max_actions": settings.rollout_max_actions,
+        "minimum_paired_repeats": settings.minimum_paired_repeats,
+    }
+    replay_directory = args.replay_dir.resolve()
+    replay_directory.mkdir(parents=True, exist_ok=True)
+    seed_ledger = replay_directory / "maps.sqlite"
+    run = training_run_from_args(args, "mcts_policy")
+    run.write_config(training=training, mcts=mcts, settings=settings, seed_ledger=seed_ledger,
+                     replay_identity=replay_identity, resolved_device=str(device))
+    results = []
+    incumbent = str(args.model_in)
+    for index in range(1, args.rounds + 1):
+        child = run.child(f"round_{index:03d}")
+        collection_seed = (training.seed - 1 + (index - 1) * 10_000_019) % (2**31 - 1) + 1
+        evaluation_seed = (args.evaluation_seed - 1 + (index - 1) * 20_000_033) % (2**31 - 1) + 1
+        destination = args.checkpoint_dir / f"{args.checkpoint_prefix}-{index:03d}-{uuid4().hex[:12]}.pt"
+        report = run_mcts_policy_round(
+            candidate, opponent, replace(training, seed=collection_seed), mcts, settings,
+            evaluation_seed=evaluation_seed, seed_ledger=seed_ledger, run_directory=child.directory,
+            replay_directory=replay_directory, replay_identity=replay_identity, pool_options=pool_options,
+            checkpoint_path=destination,
+        )
+        incumbent = report.get("policy_checkpoint") or incumbent
+        child.finish(report, plots=False)
+        if "policy_arena" in report:
+            _log_arena(report["policy_arena"])
+        summary = {
+            "round": index,
+            "policy_accepted": report["policy_accepted"],
+            "reason": report["reason"],
+            "incumbent": str(incumbent),
+            "summary": str(child.directory / "summary.json"),
+        }
+        results.append(summary)
+        run.event("mcts_policy_round", **summary)
+        print(f"MCTS policy round {index}/{args.rounds} | accepted={int(summary['policy_accepted'])} | "
+              f"reason={summary['reason']}", flush=True)
+    result = {"rounds": results, "incumbent": str(incumbent), "run_dir": str(run.directory)}
+    run.finish(result, plots=False)
+    print_summary(result)
+
+
+if __name__ == "__main__":
+    main()

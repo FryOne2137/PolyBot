@@ -43,12 +43,12 @@ def main() -> None:
     parser.add_argument(
         "--mode",
         choices=(
-            "mcts", "flat", "mcts-vs-raw", "mcts-turn-reply", "turn-plan", "turn-plan-diagnostics", "mcts-diagnostics",
+            "mcts", "flat", "mcts-vs-raw", "mcts-budget", "mcts-turn-reply", "turn-plan", "turn-plan-diagnostics", "mcts-diagnostics",
             "mcts-value-ablation", "mcts-value-diagnostics", "mcts-first-divergence", "mcts-value-matrix",
             "mcts-branch-agreement", "mcts-value-regression", "mcts-value-disagreements",
         ),
         default="mcts",
-        help="Evaluate search, raw policy, search gain, or belief/value diagnostics (leaf scales 1, 0.25, 0)",
+        help="Evaluate search, raw policy, or diagnostics. mcts-budget compares 32/4, 32/2 and 64/4 against raw.",
     )
     parser.add_argument("--games", type=int, default=10, help="Game count outside mcts-value-matrix")
     parser.add_argument(
@@ -88,18 +88,19 @@ def main() -> None:
         "--continuation-value-scale", type=float, choices=(0.0, 1.0),
         help="Common MCTS leaf value scale for both continuations in mcts-first-divergence (default: 1)",
     )
-    parser.add_argument("--simulations", type=int, default=32)
-    parser.add_argument("--particles", type=int, default=2)
+    parser.add_argument("--simulations", type=int, default=32, help="MCTS simulations outside mcts-budget")
+    parser.add_argument("--particles", type=int, default=2, help="Belief particles outside mcts-budget")
     parser.add_argument(
         "--belief-particle-temperature", type=float,
-        help="Belief sampling temperature (default: 0.15 for turn planning, 0 otherwise)",
+        help="Belief sampling temperature (default: 0.15 for turn planning and mcts-budget, 0 otherwise)",
     )
     parser.add_argument(
-        "--leaf-value-scale", type=float, default=1.0, help="Candidate leaf value scale in paired search benchmarks",
+        "--leaf-value-scale", type=float, default=1.0,
+        help="Candidate leaf value scale in paired search benchmarks, or both players' scale in mcts-budget",
     )
     parser.add_argument(
-        "--opponent-leaf-value-scale", type=float, default=1.0,
-        help="Simulated opponent leaf value scale in paired search benchmarks",
+        "--opponent-leaf-value-scale", type=float,
+        help="Simulated opponent leaf value scale in paired search benchmarks (default: 1, or shared in mcts-budget)",
     )
     parser.add_argument(
         "--belief-action-mode", choices=("strict", "root_shield"),
@@ -177,10 +178,15 @@ def main() -> None:
         help="Set to a nonzero value only when evaluating the anchored search policy.",
     )
     args = parser.parse_args()
+    mcts_budget_mode = args.mode == "mcts-budget"
     turn_reply_mode = args.mode == "mcts-turn-reply"
     turn_plan_diagnostic_mode = args.mode == "turn-plan-diagnostics"
     turn_plan_mode = args.mode == "turn-plan" or turn_plan_diagnostic_mode
-    paired_search_mode = turn_reply_mode or turn_plan_mode or args.mode == "mcts-vs-raw"
+    paired_search_mode = mcts_budget_mode or turn_reply_mode or turn_plan_mode or args.mode == "mcts-vs-raw"
+    if args.opponent_leaf_value_scale is None:
+        args.opponent_leaf_value_scale = args.leaf_value_scale if mcts_budget_mode else 1.0
+    if mcts_budget_mode and args.opponent_leaf_value_scale != args.leaf_value_scale:
+        parser.error("mcts-budget requires the same leaf value scale for both players")
     if args.turn_plan_third_turn_max_actions and not turn_plan_mode:
         parser.error("--turn-plan-third-turn-max-actions requires a turn-plan mode")
     if turn_plan_diagnostic_mode and args.turn_plan_diagnostic_positions == 0:
@@ -192,8 +198,8 @@ def main() -> None:
     if turn_plan_diagnostics is not None and (not turn_plan_mode or args.turn_plan_third_turn_max_actions < 1):
         parser.error("turn-plan diagnostics require a turn-plan mode and a positive --turn-plan-third-turn-max-actions")
     if args.belief_particle_temperature is None:
-        args.belief_particle_temperature = 0.15 if (turn_reply_mode or turn_plan_mode) else 0.0
-    if args.require_native_actor_search or turn_reply_mode or turn_plan_mode:
+        args.belief_particle_temperature = 0.15 if (mcts_budget_mode or turn_reply_mode or turn_plan_mode) else 0.0
+    if args.require_native_actor_search or mcts_budget_mode or turn_reply_mode or turn_plan_mode:
         from PolyEnv import SelfPlayPool
 
         if not all(hasattr(SelfPlayPool, name) for name in (
@@ -481,7 +487,11 @@ def main() -> None:
             seeds = args.map_seeds or tuple(range(training.seed, training.seed + args.games // 2))
             pool_options["prior_scale"] = 1.0
             pool_options["belief_action_mode"] = args.belief_action_mode or "strict"
-            if turn_plan is not None:
+            if mcts_budget_mode:
+                from polybot.evaluation.mcts_benchmark import evaluate_mcts_budget
+
+                evaluate = evaluate_mcts_budget
+            elif turn_plan is not None:
                 from polybot.evaluation.mcts_benchmark import evaluate_turn_plan_benchmark, evaluate_turn_plan_diagnostics
 
                 evaluate = evaluate_turn_plan_diagnostics if turn_plan_diagnostic_mode else evaluate_turn_plan_benchmark
@@ -508,8 +518,6 @@ def main() -> None:
             )
             summary["configuration"] = {
                 **summary.get("configuration", {}),
-                "simulations": mcts.simulations,
-                "particles": mcts.particles,
                 "belief_particle_temperature": mcts.belief_particle_temperature,
                 "candidate_leaf_value_scale": args.leaf_value_scale,
                 "opponent_leaf_value_scale": args.opponent_leaf_value_scale,
@@ -519,6 +527,8 @@ def main() -> None:
                 "map_size": training.map_size,
                 "player_tribes": list(training.player_tribes),
             }
+            if not mcts_budget_mode:
+                summary["configuration"].update(simulations=mcts.simulations, particles=mcts.particles)
             if turn_reply is not None:
                 summary["configuration"]["turn_reply"] = asdict(turn_reply)
                 summary["configuration"]["turn_reply_value_scale"] = pool_options["turn_reply_value_scale"]

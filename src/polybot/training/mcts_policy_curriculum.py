@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from io import BytesIO
 import sqlite3
 
@@ -14,6 +14,8 @@ import torch
 from ..evaluation.mcts_benchmark import paired_search_gain, run_paired_pool_arm
 from ..infrastructure.model_io import save_model
 from .flat_experiments import model_fingerprint
+from .mcts_joint_fit import fit_joint_mcts_heads, joint_mcts_head_state, load_joint_mcts_head_state
+from .mcts_joint_replay import joint_aux_replay
 from .mcts_policy_pairs import collect_mcts_policy_pairs
 from .mcts_value_stage import _fingerprint, _fresh_map_seed
 from .mcts_value_stage_arena import _paired_comparison
@@ -165,17 +167,26 @@ def run_mcts_policy_round(
         raise ValueError("native policy training requires a distinct frozen opponent and two players")
     if mcts.simulations < 2:
         raise ValueError("native policy training requires a search budget that can visit an action")
+    verified_turn_reply = pool_options.get("verified_turn_reply")
+    joint = verified_turn_reply is not None
+    if verified_turn_reply is not None and (mcts.simulations, mcts.particles, settings.hypotheses) != (64, 2, 2):
+        raise ValueError("three-turn policy training requires 64 simulations, two particles and two hypotheses")
     hypotheses = min(settings.hypotheses, max(1, mcts.particles), mcts.simulations // 2)
     if settings.minimum_paired_repeats > hypotheses * settings.rollout_repeats:
         raise ValueError("native search and rollout budgets cannot meet the paired repeat threshold")
     replay_directory.mkdir(parents=True, exist_ok=True)
     if seed_ledger.parent != replay_directory:
         raise ValueError("policy replay and map ledger must share a directory")
-    identity = _fingerprint({**replay_identity, "candidate": model_fingerprint(candidate)})
+    identity_data = {**replay_identity, "candidate": model_fingerprint(candidate)}
+    if verified_turn_reply is not None:
+        identity_data["verified_turn_reply"] = asdict(verified_turn_reply)
+    identity = _fingerprint(identity_data)
     collection_maps, arena_maps = _reserve_maps(seed_ledger, training.seed, evaluation_seed, settings)
+    auxiliary = []
     examples, collection = collect_mcts_policy_pairs(
         candidate, opponent, replace(training, seed=collection_maps[0]), mcts, collection_maps,
         settings=settings, pool_options=pool_options,
+        **({"auxiliary_out": auxiliary} if joint else {}),
     )
     valid = collection["valid"]
     replay, maps = _policy_replay(
@@ -186,31 +197,53 @@ def run_mcts_policy_round(
         "run_directory": str(run_directory), "policy_accepted": False, "policy_checkpoint": None,
         "collection_maps": list(collection_maps), "arena_maps": list(arena_maps), "collection": collection,
         "replay_targets": len(replay), "replay_maps": sorted(maps), "replay_database": str(seed_ledger),
+        "mode": "three_turn" if verified_turn_reply is not None else "native_mcts",
+        "training_heads": ["policy", "value", "belief"] if joint else ["policy"],
     }
+    if joint:
+        report["verified_turn_reply"] = asdict(verified_turn_reply)
+        auxiliary = joint_aux_replay(seed_ledger, identity, auxiliary if valid else [], collection_maps)
+        report["auxiliary_replay_targets"] = len(auxiliary)
+        report["auxiliary_terminal_value_targets"] = sum(row.value_loss_weight > 0 for row in auxiliary)
+        report["auxiliary_hidden_belief_targets"] = sum(bool(row.hidden_mask.any()) for row in auxiliary)
     print(f"native policy collection | new={len(examples)} | replay={len(replay)} | maps={len(maps)}", flush=True)
     if len(replay) < settings.minimum_positive_positions or len(maps) < 2:
         report["reason"] = "insufficient_verified_moves" if valid else "collection_invalid"
         return report
-    head, fit = fit_turn_plan_policy(
-        candidate, replay, updates=settings.policy_updates, batch_size=training.batch_size,
+    fit_options = dict(
+        updates=settings.policy_updates, batch_size=training.batch_size,
         learning_rate=settings.policy_learning_rate, seed=collection_maps[0], anchor_weight=settings.policy_anchor_weight,
     )
+    if joint:
+        head, fit = fit_joint_mcts_heads(candidate, replay, auxiliary, training, **fit_options)
+    else:
+        head, fit = fit_turn_plan_policy(candidate, replay, **fit_options)
     report["policy_fit"] = fit
     if head is None:
         report["reason"] = fit["reason"]
         return report
 
+    if joint:
+        original = joint_mcts_head_state(candidate)
+
+        def apply_head(state):
+            load_joint_mcts_head_state(candidate, state)
+    else:
+        original = deepcopy(candidate.shared_action_policy.state_dict())
+        apply_head = candidate.shared_action_policy.load_state_dict
+    raw_options = dict(pool_options)
+    raw_options.pop("verified_turn_reply", None)
+
     def play(label, search):
         return run_paired_pool_arm(
             candidate, opponent, replace(training, seed=arena_maps[0]), mcts, arena_maps,
-            **pool_options, model_a_uses_mcts=search, model_a_label=label,
+            **(pool_options if search else raw_options), model_a_uses_mcts=search, model_a_label=label,
         )
 
     arms = {"old_raw": play("incumbent raw", False), "old_mcts": play("incumbent MCTS", True)}
-    original = deepcopy(candidate.shared_action_policy.state_dict())
     keep = False
     try:
-        candidate.shared_action_policy.load_state_dict(head)
+        apply_head(head)
         arms["new_raw"] = play("fitted raw", False)
         arms["new_mcts"] = play("fitted MCTS", True)
         arena = _policy_arena(arms, arena_maps, settings)
@@ -223,5 +256,5 @@ def run_mcts_policy_round(
             report["reason"] = "gameplay_gain_not_confirmed" if arena["valid"] else "arena_invalid"
     finally:
         if not keep:
-            candidate.shared_action_policy.load_state_dict(original)
+            apply_head(original)
     return report

@@ -51,12 +51,14 @@ def _arguments(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argpars
     parser.add_argument("--rollout-max-actions", type=int, default=defaults.rollout_max_actions)
     parser.add_argument("--minimum-paired-repeats", type=int, default=defaults.minimum_paired_repeats)
     parser.add_argument("--minimum-positive-positions", type=int, default=defaults.minimum_positive_positions)
-    parser.add_argument("--policy-updates", type=int, default=defaults.policy_updates)
-    parser.add_argument("--policy-learning-rate", type=float, default=defaults.policy_learning_rate)
+    parser.add_argument("--policy-updates", type=int, default=defaults.policy_updates,
+                        help="Optimizer updates per fit; --three-turn updates policy, value and belief together")
+    parser.add_argument("--policy-learning-rate", type=float, default=defaults.policy_learning_rate,
+                        help="Learning rate for the heads being fitted")
     parser.add_argument("--policy-anchor-weight", type=float, default=defaults.policy_anchor_weight)
     parser.add_argument("--minimum-gain", type=float, default=defaults.minimum_gain)
-    parser.add_argument("--simulations", type=int, default=32)
-    parser.add_argument("--particles", type=int, default=4)
+    parser.add_argument("--simulations", type=int, help="Native simulations per decision (32 by default, 64 with --three-turn)")
+    parser.add_argument("--particles", type=int, help="Belief particles (4 by default, 2 with --three-turn)")
     parser.add_argument("--search-top-actions", type=int, default=0)
     parser.add_argument("--value-scale", type=float, default=0.25, help="Same neural leaf scale for both players")
     parser.add_argument("--belief-particle-temperature", type=float, default=0.15)
@@ -68,7 +70,27 @@ def _arguments(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argpars
     parser.add_argument("--max-pending-leaves", type=int, default=4)
     parser.add_argument("--visible-action-history", type=int, default=32)
     parser.add_argument("--mcts-max-actions", type=int, default=1024)
+    three_turn = parser.add_argument_group("Three-turn policy teacher")
+    three_turn.add_argument(
+        "--three-turn", action="store_true",
+        help="Compare moves through the next own turn and train policy, value and belief jointly",
+    )
+    three_turn.add_argument(
+        "--three-turn-reply-max-actions", type=int, default=64,
+        help="Per-branch action cap through the end of the opponent's turn",
+    )
+    three_turn.add_argument(
+        "--three-turn-next-max-actions", type=int, default=32,
+        help="Per-branch action cap for the candidate's next turn",
+    )
+    three_turn.add_argument("--three-turn-min-gain", type=float, default=0.05)
     args = parser.parse_args(argv)
+    if args.simulations is None:
+        args.simulations = 64 if args.three_turn else 32
+    if args.particles is None:
+        args.particles = 2 if args.three_turn else 4
+    if args.three_turn and (args.simulations, args.particles, args.hypotheses) != (64, 2, 2):
+        parser.error("--three-turn requires --simulations 64, --particles 2 and --hypotheses 2")
     if (args.rounds < 1 or args.num_envs < 2 or args.simulations < 2 or args.belief_retries < 0
             or args.search_top_actions < 0 or not 0 <= args.visible_action_history <= 1024
             or min(args.num_threads, args.max_moves, args.particles, args.max_pending_leaves,
@@ -91,10 +113,28 @@ def _log_arena(arena):
     print(f"MCTS policy arena | maps={len(arena['terminal_maps'])} | {scores_text} | failed={failed}", flush=True)
 
 
+def _log_three_turn_collection(collection):
+    chunks = collection["arena_chunks"]
+    attempted = sum(chunk.get("three_turn_attempted_roots", 0) for chunk in chunks)
+    scored = sum(chunk.get("three_turn_scored_roots", 0) for chunk in chunks)
+    selected = sum(chunk.get("three_turn_changed_moves", 0) for chunk in chunks)
+    print(f"MCTS three-turn | attempted={attempted} | completed={scored} | selected={selected} | "
+          f"verified={collection['targets']}", flush=True)
+
+
 def main(argv: list[str] | None = None) -> None:
     parser, args = _arguments(argv)
 
     try:
+        verified_turn_reply = None
+        if args.three_turn:
+            from polybot.evaluation.verified_turn_reply import VerifiedTurnReplyConfig
+
+            verified_turn_reply = VerifiedTurnReplyConfig(
+                max_reply_actions=args.three_turn_reply_max_actions,
+                max_next_turn_actions=args.three_turn_next_max_actions,
+                min_gain=args.three_turn_min_gain,
+            )
         training = training_config_from_args(args)
         settings = MCTSPolicyCurriculum(
             collection_maps=args.collection_maps, arena_maps=args.arena_maps,
@@ -138,13 +178,17 @@ def main(argv: list[str] | None = None) -> None:
         "leaf_value_scale": args.value_scale,
         "opponent_leaf_value_scale": args.value_scale,
     }
+    replay_pool_options = dict(pool_options)
+    if verified_turn_reply is not None:
+        pool_options["verified_turn_reply"] = verified_turn_reply
+        replay_pool_options["verified_turn_reply"] = asdict(verified_turn_reply)
     replay_identity = {
         **value_replay_identity(candidate, training, visible_action_history=args.visible_action_history),
         "feature_source": "verified_native_mcts_decision",
         "candidate": model_fingerprint(candidate),
         "opponent": model_fingerprint(opponent),
         "mcts": asdict(mcts),
-        "pool": pool_options,
+        "pool": replay_pool_options,
         "hypotheses": settings.hypotheses,
         "rollout_repeats": settings.rollout_repeats,
         "rollout_temperature": settings.rollout_temperature,
@@ -172,6 +216,13 @@ def main(argv: list[str] | None = None) -> None:
         )
         incumbent = report.get("policy_checkpoint") or incumbent
         child.finish(report, plots=False)
+        if verified_turn_reply is not None:
+            _log_three_turn_collection(report["collection"])
+            fit = report.get("policy_fit", {})
+            print(f"MCTS joint fit | policy={fit.get('policy_updates', 0)} | "
+                  f"value={fit.get('value_updates', 0)} | belief={fit.get('belief_updates', 0)} | "
+                  f"terminal labels={report.get('auxiliary_terminal_value_targets', 0)} | "
+                  f"hidden-map labels={report.get('auxiliary_hidden_belief_targets', 0)}", flush=True)
         if "policy_arena" in report:
             _log_arena(report["policy_arena"])
         summary = {
@@ -186,6 +237,8 @@ def main(argv: list[str] | None = None) -> None:
         print(f"MCTS policy round {index}/{args.rounds} | accepted={int(summary['policy_accepted'])} | "
               f"reason={summary['reason']}", flush=True)
     result = {"rounds": results, "incumbent": str(incumbent), "run_dir": str(run.directory)}
+    if verified_turn_reply is not None:
+        result["verified_turn_reply"] = asdict(verified_turn_reply)
     run.finish(result, plots=False)
     print_summary(result)
 

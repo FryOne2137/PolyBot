@@ -1,10 +1,13 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 
-from polybot.config import MCTSConfig, TrainingConfig
+from polybot.config import MCTSConfig, ModelConfig, TrainingConfig
+from polybot.models.policy_value_belief import PolicyValueBeliefNet
 from polybot.training import mcts_policy_pairs as policy
+from polybot.training.routed_self_play_pool import RoutedPoolSearch
 from polybot.training.turn_plan_policy import TurnPlanPolicyTarget
 
 
@@ -113,6 +116,121 @@ def test_policy_collection_keeps_the_other_map_in_a_partially_failed_chunk(monke
     assert report["valid"] and report["counts"]["discarded_pairs"] == 1
     result, = report["arena_chunks"]
     assert result["skipped_pair_events"][0]["action_prefixes"] == [[4], [7]]
+
+
+def test_joint_collection_keeps_true_results_per_observer_and_masks_truncation(monkeypatch):
+    models = torch.nn.Linear(4, 1), torch.nn.Linear(4, 1)
+    training = TrainingConfig()
+    settings = SimpleNamespace(positions_per_game=1, hypotheses=1, rollout_repeats=3, rollout_max_actions=20,
+                               rollout_temperature=0.5, minimum_paired_repeats=3)
+    visible = np.zeros((4, 121, 24), dtype=np.int32)
+    visible[:, 0, 0] = 1
+    target = visible.copy()
+    target[:, 1, 19] = 2
+    request = {
+        "map_tokens": visible, "state": np.zeros((4, 9), dtype=np.int32),
+        "action_features": np.zeros((4, 2, 17), dtype=np.int32),
+        "action_mask": np.array([[True, False]] * 4),
+        "visible_action_history": np.zeros((4, 1, 12), dtype=np.int32),
+        "visible_action_history_mask": np.ones((4, 1), dtype=bool),
+    }
+    truth_reads = 0
+
+    def read_targets():
+        nonlocal truth_reads
+        truth_reads += 1
+        return target
+
+    def play(*args, **kwargs):
+        capture = kwargs["training_position_callback"]
+        capture(np.arange(4), request, np.zeros(4, dtype=bool), read_targets)
+        assert truth_reads == 0
+        for seat in (0, 1):
+            request["to_play"] = np.full(4, seat)
+            request["visible_action_history"][:, 0, 2] = seat + 5
+            capture(np.arange(4), request, np.ones(4, dtype=bool), read_targets)
+        record = kwargs["game_callback"]
+        for index, seed, truncated in [(0, 91, 0), (2, 92, 0), (3, 92, 1)]:
+            record({"game_index": index, "map_seed": seed, "winner_player": 1, "truncated": truncated})
+        return {
+            "valid": False, "partial_evaluation": True, "completed_games": 2, "evaluated_map_seeds": [92],
+        }
+
+    monkeypatch.setattr(policy, "evaluate_matches_pool", play)
+    auxiliary = []
+    examples, report = policy.collect_mcts_policy_pairs(
+        *models, training, MCTSConfig(), [91, 92], settings=settings, pool_options={"max_envs": 4},
+        auxiliary_out=auxiliary, auxiliary_positions_per_game=2,
+    )
+    assert not examples
+    assert truth_reads == 2
+    assert report["valid"]
+    assert report["auxiliary"] == {"positions": 4, "terminal_positions": 2, "belief_positions": 4}
+    assert [(row.map_seed, row.player_id, row.value_target, row.value_loss_weight) for row in auxiliary] == [
+        (92, 0, -1.0, 1.0), (92, 1, 1.0, 1.0),
+        (92, 0, 0.0, 0.0), (92, 1, 0.0, 0.0),
+    ]
+    for row in auxiliary:
+        assert row.policy_loss_weight == 0
+        assert row.map_tokens[1, 19] == 0 and row.full_map_target[1, 19] == 2 and row.hidden_mask[1]
+        assert row.action_history[0, 2] == row.player_id + 5
+        assert len(row.action_categorical) == 1
+
+
+def test_joint_collection_reads_native_targets_during_masked_search(monkeypatch):
+    from PolyEnv import SelfPlayPool
+
+    if not hasattr(SelfPlayPool, "submit_actor_beliefs"):
+        pytest.skip("requires the actor-only PolyEnv integration patch")
+    model = PolicyValueBeliefNet(ModelConfig(
+        d_model=16, transformer_layers=1, attention_heads=4, belief_decoder_layers=1,
+        action_encoder_dim=16, action_encoder_heads=4, action_latent_count=4,
+    )).eval()
+    native_search = RoutedPoolSearch.search
+    evaluate = policy.evaluate_matches_pool
+    searches = []
+    truth_with_active_forest = []
+
+    def search(instance, request, active, **kwargs):
+        root = native_search(instance, request, active, **kwargs)
+        searches.append(instance)
+        return root
+
+    def verify_callback(*args, **kwargs):
+        capture = kwargs["training_position_callback"]
+
+        def verify(indices, request, active, read_targets):
+            observed = request["map_tokens"].copy()
+
+            def read():
+                truth_with_active_forest.append(bool(searches[-1].pool.search_active))
+                targets = read_targets()
+                assert targets.shape == observed.shape
+                assert np.any(targets[observed[..., 0] == 0] != observed[observed[..., 0] == 0])
+                return targets
+
+            capture(indices, request, active, read)
+            np.testing.assert_array_equal(request["map_tokens"], observed)
+
+        kwargs["training_position_callback"] = verify
+        return evaluate(*args, **kwargs)
+
+    monkeypatch.setattr(RoutedPoolSearch, "search", search)
+    monkeypatch.setattr(RoutedPoolSearch, "_actor_particles",
+                        lambda instance, request, rows, count, *_: instance._actor_conservative_particles(request, rows, count))
+    monkeypatch.setattr(policy, "evaluate_matches_pool", verify_callback)
+    settings = SimpleNamespace(positions_per_game=1, hypotheses=1, rollout_repeats=3, rollout_max_actions=1,
+                               rollout_temperature=0.5, minimum_paired_repeats=3)
+    auxiliary = []
+    _, report = policy.collect_mcts_policy_pairs(
+        model, model, TrainingConfig(device="cpu", max_moves=2),
+        MCTSConfig(simulations=2, particles=1), [2110038415], settings=settings,
+        pool_options={"max_envs": 2, "num_threads": 1, "belief_retries": 0, "visible_action_history": 4},
+        auxiliary_out=auxiliary, auxiliary_positions_per_game=2,
+    )
+    assert report["valid"] and any(truth_with_active_forest)
+    assert report["auxiliary"] == {"positions": 4, "terminal_positions": 0, "belief_positions": 4}
+    assert all(row.map_seed == 2110038415 and row.value_loss_weight == 0 for row in auxiliary)
 
 
 def test_reservoir_replaces_opening_example_and_preserves_it_after_failed_capture(monkeypatch):

@@ -15,7 +15,9 @@ from ..planning.turn_reply import _outcome
 from .belief_recovery import random_stream_seed
 from .flat_experiments import isolated_rng
 from .mcts_value_replay import _map_seeds
+from .replay_buffer import TrainingExample
 from .routed_self_play_pool import evaluate_matches_pool
+from .self_play_pool_train import _root_examples
 from .turn_plan_policy import TurnPlanPolicyTarget, encode_policy_target
 from .turn_plan_value import _rollout_values
 
@@ -53,11 +55,12 @@ def _branch(source, tokens, player, action, legal, journal):
 
 
 class _PairCollector(PublicGameMirrors):
-    def __init__(self, candidate, training, seeds, history, settings, game_offset):
+    def __init__(self, candidate, training, seeds, history, settings, game_offset, *, require_all_hypotheses=False):
         super().__init__(training, seeds, history)
         self.candidate = candidate
         self.settings = settings
         self.game_offset = game_offset
+        self.require_all_hypotheses = require_all_hypotheses
         self.samples: list[dict[int, _Pair]] = [{} for _ in seeds]
         self.action_prefixes: list[list[int]] = [[] for _ in seeds]
         self.seen = Counter()
@@ -131,7 +134,7 @@ class _PairCollector(PublicGameMirrors):
             hypotheses.append(hypothesis)
             if len(hypotheses) == self.settings.hypotheses:
                 break
-        if not hypotheses:
+        if not hypotheses or (self.require_all_hypotheses and len(hypotheses) != self.settings.hypotheses):
             self.counts["unavailable_pairs"] += 1
             return
         # Encode on the live public packet, independent of which particle won.
@@ -139,6 +142,69 @@ class _PairCollector(PublicGameMirrors):
         key = (int(context["map_seed"]), self.game_offset + index, player, int(context["move"]))
         self.counts["reservoir_replacements"] += int(slot in self.samples[index])
         self.samples[index][slot] = _Pair(key, int(raw_action), int(search_action), target, tuple(hypotheses))
+
+
+class _AuxiliaryCollector:
+    """Keep a bounded sample of played observations from both observers."""
+
+    def __init__(self, training, seeds, capacity, game_offset):
+        self.training = training
+        self.capacity = capacity
+        self.samples: list[dict[int, TrainingExample]] = [{} for _ in seeds]
+        self.observed = Counter()
+        self.games = {}
+        self.rngs = [
+            np.random.default_rng(random_stream_seed(training.seed, int(seed), game_offset + row, 0x415558))
+            for row, seed in enumerate(seeds)
+        ]
+
+    def capture(self, indices, request, active, read_targets):
+        selected = []
+        for row in np.flatnonzero(active):
+            index = int(indices[row])
+            self.observed[index] += 1
+            seen = self.observed[index]
+            slot = seen - 1 if seen <= self.capacity else int(self.rngs[index].integers(seen))
+            if slot < self.capacity:
+                selected.append((int(row), index, slot))
+        if not selected:
+            return
+        rows = [row for row, _, _ in selected]
+        public = {field: values[rows] for field, values in request.items()}
+        full_maps = read_targets()[rows]
+        # These examples supervise only the auxiliary heads. The policy
+        # trainer receives its separate targets from verified search moves.
+        neutral = {"policy": np.zeros_like(public["action_mask"], dtype=np.float32)}
+        examples = _root_examples(public, neutral, self.training, full_maps)
+        for (_, index, slot), example in zip(selected, examples, strict=True):
+            self.samples[index][slot] = example
+
+    def finish_game(self, game):
+        self.games[int(game["game_index"])] = game
+
+    def retained_examples(self, evaluated):
+        examples = []
+        for index, game in sorted(self.games.items()):
+            seed = int(game["map_seed"])
+            if seed not in evaluated:
+                continue
+            terminal = not bool(game["truncated"])
+            for example in self.samples[index].values():
+                example.map_seed = seed
+                example.policy_loss_weight = 0.0
+                example.value_loss_weight = float(terminal)
+                if terminal:
+                    example.value_target = _outcome(int(game["winner_player"]), example.player_id)
+                examples.append(example)
+        return examples
+
+
+def _auxiliary_counts(examples):
+    return {
+        "positions": len(examples),
+        "terminal_positions": sum(row.value_loss_weight > 0 for row in examples),
+        "belief_positions": sum(bool(row.hidden_mask.any()) for row in examples),
+    }
 
 
 def _paired_results(pairs, outcomes, repeats, minimum_paired_repeats):
@@ -174,12 +240,18 @@ def _paired_results(pairs, outcomes, repeats, minimum_paired_repeats):
     return examples, report
 
 
-def collect_mcts_policy_pairs(candidate, opponent, training, mcts, maps, *, settings, pool_options):
+def collect_mcts_policy_pairs(
+    candidate, opponent, training, mcts, maps, *, settings, pool_options,
+    auxiliary_out: list[TrainingExample] | None = None, auxiliary_positions_per_game: int = 12,
+):
     """Label disagreements on fresh training maps with both seats represented.
 
     Each continuation uses the same accepted world and random stream per seat
     for raw and search. Only complete paired outcomes from the acting seat's
     perspective can support a policy target.
+
+    An auxiliary sink additionally receives live observations with real
+    win/draw/loss labels and training-only hidden map targets.
     """
     maps = tuple(maps)
     if not maps or len(_map_seeds(maps)) != len(maps) or len(training.player_tribes) != 2:
@@ -191,11 +263,16 @@ def collect_mcts_policy_pairs(candidate, opponent, training, mcts, maps, *, sett
         raise ValueError("invalid MCTS policy rollout budget")
     seeds = [int(seed) for seed in maps for _ in range(2)]
     options = dict(pool_options)
+    three_turn = options.get("verified_turn_reply") is not None
+    if three_turn and settings.hypotheses != 2:
+        raise ValueError("verified three-turn policy labels require both search hypotheses")
     num_envs = options.pop("num_envs", 8)
     batch_size = int(options.setdefault("max_envs", num_envs))
     history = int(options.get("visible_action_history", 0))
     if batch_size < 2 or history < 0:
         raise ValueError("MCTS policy collection requires at least two slots and nonnegative history")
+    if auxiliary_out is not None and auxiliary_positions_per_game < 1:
+        raise ValueError("MCTS auxiliary collection requires a positive per-game capacity")
     options.update(
         replace_failed_pairs=False, skip_failed_fixed_pairs=True,
         model_a_uses_mcts=True, model_b_uses_mcts=False,
@@ -204,6 +281,7 @@ def collect_mcts_policy_pairs(candidate, opponent, training, mcts, maps, *, sett
         turn_plan=None, plan_pair_callback=None, plan_move_callback=None, plan_diagnostic_callback=None,
     )
     pairs, chunks, counts = [], [], Counter()
+    auxiliary_rows = []
     chunk_size = batch_size - batch_size % 2
     modes = candidate.training, opponent.training
     try:
@@ -212,18 +290,27 @@ def collect_mcts_policy_pairs(candidate, opponent, training, mcts, maps, *, sett
         with isolated_rng(), torch.no_grad():
             for start in range(0, len(seeds), chunk_size):
                 schedule = seeds[start:start + chunk_size]
-                collector = _PairCollector(candidate, training, schedule, history, settings, start)
+                collector = _PairCollector(
+                    candidate, training, schedule, history, settings, start,
+                    require_all_hypotheses=three_turn,
+                )
                 options.update(map_seeds=schedule, action_callback=collector.advance,
                                belief_decision_callback=collector.capture)
+                auxiliary = None
+                if auxiliary_out is not None:
+                    auxiliary = _AuxiliaryCollector(training, schedule, auxiliary_positions_per_game, start)
+                    options.update(game_callback=auxiliary.finish_game, training_position_callback=auxiliary.capture)
                 arena = evaluate_matches_pool(candidate, opponent, training, mcts, len(schedule), **options)
                 completed = int(arena.get("completed_games", 0))
                 valid = bool(arena.get("valid")) and completed == len(schedule)
                 captured = collector.pairs
                 partial = bool(arena.get("partial_evaluation"))
+                evaluated = set()
                 if valid:
+                    evaluated.update(schedule)
                     retained = captured
                 elif partial:
-                    evaluated = set(arena.get("evaluated_map_seeds", ()))
+                    evaluated.update(arena.get("evaluated_map_seeds", ()))
                     retained = [pair for pair in captured if pair.key[0] in evaluated]
                 else:
                     retained = []
@@ -243,7 +330,12 @@ def collect_mcts_policy_pairs(candidate, opponent, training, mcts, maps, *, sett
                     "belief_movement_repair_trials": int(arena.get("belief_movement_repair_trials", 0)),
                     "belief_movement_repaired_roots": int(arena.get("belief_movement_repaired_roots", 0)),
                     "captured_pairs": len(captured), "retained_pairs": len(retained),
+                    **{name: value for name, value in arena.items() if name.startswith("three_turn_")},
                 })
+                if auxiliary is not None:
+                    rows = auxiliary.retained_examples(evaluated)
+                    chunks[-1]["auxiliary"] = _auxiliary_counts(rows)
+                    auxiliary_rows.extend(rows)
                 counts.update(collector.counts)
                 pairs.extend(retained)
                 counts["discarded_pairs"] += len(captured) - len(retained)
@@ -275,7 +367,7 @@ def collect_mcts_policy_pairs(candidate, opponent, training, mcts, maps, *, sett
         pairs, outcomes, settings.rollout_repeats, settings.minimum_paired_repeats,
     )
     valid = any(chunk["valid"] or (chunk["partial_evaluation"] and chunk["completed_games"] > 0) for chunk in chunks)
-    return examples, {
+    report = {
         "valid": valid,
         "reason": ("collection_invalid" if not valid else "collected" if examples else "no_supported_search_moves"),
         "map_seeds": list(map(int, maps)), "arena_chunks": chunks, "captured_pairs": len(pairs),
@@ -283,3 +375,7 @@ def collect_mcts_policy_pairs(candidate, opponent, training, mcts, maps, *, sett
         "targets": len(examples), "completed_paired_repeats": sum(row["completed_repeats"] for row in labels),
         "counts": dict(counts), "pairs": labels,
     }
+    if auxiliary_out is not None:
+        auxiliary_out.extend(auxiliary_rows)
+        report["auxiliary"] = _auxiliary_counts(auxiliary_rows)
+    return examples, report

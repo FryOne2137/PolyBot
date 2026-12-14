@@ -1,4 +1,5 @@
 from copy import deepcopy
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -53,42 +54,72 @@ def test_native_policy_replay_and_arena_never_reuse_the_same_map(tmp_path):
 
 
 @pytest.mark.parametrize("candidate_wins", [False, True])
-def test_native_policy_saves_only_after_held_out_admission(monkeypatch, tmp_path, candidate_wins):
+@pytest.mark.parametrize("three_turn", [False, True])
+def test_native_policy_saves_only_after_held_out_admission(monkeypatch, tmp_path, candidate_wins, three_turn):
     candidate = torch.nn.Module()
     candidate.shared_action_policy = torch.nn.Linear(4, 1)
+    candidate.value_head = torch.nn.Linear(4, 1)
+    candidate.belief_heads = torch.nn.Linear(4, 1)
     candidate.config = None
     original = deepcopy(candidate.state_dict())
     next_head = {name: torch.full_like(weight, 5) for name, weight in candidate.shared_action_policy.state_dict().items()}
+    next_joint_heads = {name: torch.full_like(weight, 5) for name, weight in original.items()}
     collected = set()
+    pool_options = {}
+    mcts = MCTSConfig()
+    if three_turn:
+        from polybot.evaluation.verified_turn_reply import VerifiedTurnReplyConfig
+
+        pool_options["verified_turn_reply"] = VerifiedTurnReplyConfig()
+        mcts = MCTSConfig(simulations=64, particles=2)
 
     def collect(*args, **kwargs):
+        assert kwargs["pool_options"] == pool_options
         maps = args[4]
         collected.update(maps)
+        if three_turn:
+            kwargs["auxiliary_out"].extend(
+                SimpleNamespace(value_loss_weight=1, hidden_mask=np.ones(1, dtype=bool), map_seed=seed) for seed in maps
+            )
         examples = [TurnPlanPolicyTarget(torch.ones(2, 4), torch.tensor([0.2, 0.8]), 0)] * len(maps)
         return examples, {"valid": True, "target_map_seeds": list(maps)}
 
     def play(*args, model_a_uses_mcts, **kwargs):
         maps = args[4]
         assert collected.isdisjoint(maps)
+        if model_a_uses_mcts and three_turn:
+            assert kwargs["verified_turn_reply"] is pool_options["verified_turn_reply"]
+        else:
+            assert "verified_turn_reply" not in kwargs
         fitted = bool((candidate.shared_action_policy.weight == 5).all())
         wins = fitted and model_a_uses_mcts and candidate_wins
         return _play_scores(maps, (float(wins), 1.0))
 
     def save(path, model, config):
         assert bool((model.shared_action_policy.weight == 5).all())
+        assert bool((model.value_head.weight == 5).all()) == three_turn
+        assert bool((model.belief_heads.weight == 5).all()) == three_turn
         path.touch()
+
+    def fit_joint(model, policy, auxiliary, training, **kwargs):
+        assert three_turn and len(auxiliary) == len(policy) == 2
+        return next_joint_heads, {"updates": 1, "policy_updates": 1, "value_updates": 1, "belief_updates": 1}
 
     monkeypatch.setattr(curriculum, "collect_mcts_policy_pairs", collect)
     monkeypatch.setattr(curriculum, "fit_turn_plan_policy", lambda *args, **kwargs: (next_head, {}))
+    monkeypatch.setattr(curriculum, "fit_joint_mcts_heads", fit_joint)
+    monkeypatch.setattr(curriculum, "joint_aux_replay", lambda _path, _identity, rows, _maps: rows)
     monkeypatch.setattr(curriculum, "run_paired_pool_arm", play)
     monkeypatch.setattr(curriculum, "save_model", save)
     path = tmp_path / "proposed.pt"
     report = curriculum.run_mcts_policy_round(
-        candidate, torch.nn.Module(), TrainingConfig(seed=101), MCTSConfig(),
+        candidate, torch.nn.Module(), TrainingConfig(seed=101), mcts,
         curriculum.MCTSPolicyCurriculum(collection_maps=2, minimum_positive_positions=2),
         evaluation_seed=101, seed_ledger=tmp_path / "maps.sqlite", run_directory=tmp_path,
-        replay_directory=tmp_path, replay_identity={}, pool_options={}, checkpoint_path=path,
+        replay_directory=tmp_path, replay_identity={}, pool_options=pool_options, checkpoint_path=path,
     )
+    assert report["mode"] == ("three_turn" if three_turn else "native_mcts")
+    assert report["training_heads"] == (["policy", "value", "belief"] if three_turn else ["policy"])
     assert report["policy_accepted"] == path.exists() == candidate_wins
     if not candidate_wins:
         for name, weight in candidate.state_dict().items():

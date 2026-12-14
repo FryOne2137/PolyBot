@@ -147,3 +147,61 @@ def test_native_actor_search_and_raw_step_have_disjoint_lifecycles():
     assert np.all(request["state_id"] != state_ids)
     with pytest.raises(ValueError, match="stale"):
         pool.step_public_into_checked(np.zeros(2, dtype=np.int32), state_ids, request)
+
+
+def test_verified_three_turn_collects_only_planner_approved_turn_starts(monkeypatch):
+    from PolyEnv import SelfPlayPool
+
+    from polybot.evaluation.verified_turn_reply import VerifiedTurnReply, VerifiedTurnReplyConfig
+    from polybot.training import routed_self_play_pool as routed
+
+    if not hasattr(SelfPlayPool, "submit_actor_beliefs"):
+        pytest.skip("requires the actor-only PolyEnv integration patch")
+    model = PolicyValueBeliefNet(ModelConfig(
+        d_model=16, transformer_layers=1, attention_heads=4, belief_decoder_layers=1,
+        action_encoder_dim=16, action_encoder_heads=4, action_latent_count=4,
+    )).eval()
+    native_search = routed._evaluation_search_with_recovery
+    masks, decisions, played = [], [], []
+
+    def raw_end_turn(_search, request, rows):
+        legal = request["action_mask"].astype(bool)
+        policy = ((request["action_id"] == 0) & legal).astype(np.float32)
+        return policy, np.zeros(len(legal), dtype=np.float32)
+
+    def force_native_alternative(search, request, active, **kwargs):
+        mask = kwargs["mcts_mask"]
+        masks.append(mask.tolist())
+        root, failures = native_search(search, request, active, **kwargs)
+        for row in np.flatnonzero(mask):
+            column = np.flatnonzero(root["action_mask"][row] & (root["action_id"][row] > 0))[0]
+            root["policy"][row].fill(0)
+            root["policy"][row, column] = 1
+            root["visit_count"][row, column] = 1
+        return root, failures
+
+    def approve_one_seat(self, request, root, active, selected, particles, raw_policy):
+        mask = self.search_mask(request, active)
+        approved = mask & (request["to_play"] == 0)
+        declined = np.flatnonzero(mask & ~approved)
+        selected[declined] = raw_policy[declined].argmax(axis=1)
+        return approved
+
+    monkeypatch.setattr(RoutedPoolSearch, "direct_policy_value", raw_end_turn)
+    monkeypatch.setattr(RoutedPoolSearch, "_actor_particles",
+                        lambda search, request, rows, count, *_: search._actor_conservative_particles(request, rows, count))
+    monkeypatch.setattr(routed, "_evaluation_search_with_recovery", force_native_alternative)
+    monkeypatch.setattr(VerifiedTurnReply, "refine", approve_one_seat)
+    summary = routed.evaluate_matches_pool(
+        model, model, TrainingConfig(device="cpu", max_moves=3), MCTSConfig(simulations=64, particles=2), 2,
+        num_threads=1, max_envs=2, belief_retries=0, map_seeds=(2110038415, 2110038415),
+        replace_failed_pairs=False, model_b_uses_mcts=False, verified_turn_reply=VerifiedTurnReplyConfig(),
+        belief_decision_callback=lambda context, _request, row, raw, selected, _particles: decisions.append(
+            (context["game_index"], context["move"], raw, selected),
+        ),
+        action_callback=lambda _indices, _request, actions: played.append(actions.tolist()),
+    )
+    assert summary["valid"] and summary["completed_games"] == 2
+    assert masks[:2] == [[True, False], [False, True]]
+    assert decisions == [(0, 0, 0, played[0][0])]
+    assert played[0][0] != 0 and played[1] == [0, 0]

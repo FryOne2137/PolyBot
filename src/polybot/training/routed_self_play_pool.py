@@ -74,6 +74,7 @@ from .self_play_pool_train import (
 from .value_targets import Transition
 
 if TYPE_CHECKING:
+    from ..evaluation.verified_turn_reply import VerifiedTurnReplyConfig
     from ..planning.turn_plan import TurnPlanConfig, TurnPlanDiagnostic, TurnPlanPair
 
 GameCallback = Callable[[Mapping[str, Any]], None]
@@ -83,6 +84,9 @@ DecisionCallback = Callable[
 ]
 BeliefDecisionCallback = Callable[
     [Mapping[str, int], Mapping[str, np.ndarray], int, int, int, np.ndarray], None
+]
+TrainingPositionCallback = Callable[
+    [np.ndarray, Mapping[str, np.ndarray], np.ndarray, Callable[[], np.ndarray]], None
 ]
 
 _EVALUATION_POSITION_RECOVERY_CYCLES = 2
@@ -2260,12 +2264,14 @@ def evaluate_matches_pool(
     action_callback: ActionCallback | None = None,
     decision_callback: DecisionCallback | None = None,
     belief_decision_callback: BeliefDecisionCallback | None = None,
+    training_position_callback: TrainingPositionCallback | None = None,
     model_b_search_top_actions: int | None = None,
     model_b_search_random_actions: int | None = None,
     model_a_label: str = "model A",
     model_b_label: str = "model B",
     turn_reply: TurnReplyConfig | None = None,
     turn_reply_value_scale: float = 1.0,
+    verified_turn_reply: VerifiedTurnReplyConfig | None = None,
     turn_plan: TurnPlanConfig | None = None,
     plan_pair_callback: Callable[[Mapping[str, int], TurnPlanPair], None] | None = None,
     plan_move_callback: Callable[[Mapping[str, int], Mapping[str, np.ndarray], int, int], None] | None = None,
@@ -2307,8 +2313,16 @@ def evaluate_matches_pool(
     MCTS action differs from raw. It borrows the public packet and the actor's
     hypothetical maps from that search, including any successful recovery.
 
+    ``training_position_callback`` runs after move selection and may request
+    the real map for supervised labels before the position is advanced.
+    The label provider is valid only during the callback.
+
     ``turn_reply`` refines close decisions from model A's MCTS at turn starts.
     It uses the same accepted hypotheses and leaves the native visit counts alone.
+
+    ``verified_turn_reply`` compares the raw and MCTS first moves at turn
+    starts through a complete third turn. Remaining decisions use raw, and
+    the belief callback observes only moves approved by the turn planner.
 
     ``turn_plan`` compares full turns without native tree expansion. Model A falls
     back to its public raw policy whenever a simulated plan cannot be followed.
@@ -2330,6 +2344,8 @@ def evaluate_matches_pool(
     raw_only = not (model_a_uses_mcts or model_b_uses_mcts)
     if action_callback is not None and replace_failed_pairs:
         raise ValueError("action collection requires fixed pairs")
+    if training_position_callback is not None and replace_failed_pairs:
+        raise ValueError("training position collection requires fixed pairs")
     if decision_callback is not None and (model_b_uses_mcts or replace_failed_pairs):
         raise ValueError("decision collection requires a raw model B and fixed pairs")
     if belief_decision_callback is not None and (
@@ -2338,6 +2354,11 @@ def evaluate_matches_pool(
         raise ValueError("belief decision collection requires native MCTS model A, raw model B and fixed pairs")
     if turn_reply is not None and (not model_a_uses_mcts or model_b_uses_mcts or replace_failed_pairs):
         raise ValueError("turn-reply evaluation requires MCTS model A, raw model B and fixed pairs")
+    if verified_turn_reply is not None:
+        if not model_a_uses_mcts or model_b_uses_mcts or replace_failed_pairs or turn_reply is not None:
+            raise ValueError("verified three-turn evaluation requires MCTS model A, raw model B and fixed pairs")
+        if mcts.simulations != 64 or mcts.particles != 2 or len(training.player_tribes) != 2:
+            raise ValueError("verified three-turn evaluation requires 64 simulations, two particles and two players")
     if turn_plan is not None and (not raw_only or replace_failed_pairs):
         raise ValueError("turn-plan evaluation requires public policy models and fixed pairs")
     if turn_plan is None and any(callback is not None for callback in (
@@ -2417,6 +2438,8 @@ def evaluate_matches_pool(
     used_evaluation_seeds.update(int(seed) for seed in excluded_map_seeds)
     chunk_limit = max(2, int(max_envs) - int(max_envs) % 2)
     mode_label = "turn plan" if turn_plan is not None else ("raw" if raw_only else "MCTS")
+    if verified_turn_reply is not None:
+        mode_label = "three-turn MCTS"
     with tqdm(
         total=games,
         desc=f"evaluate {mode_label} {model_a_label} vs {model_b_label}",
@@ -2450,6 +2473,16 @@ def evaluate_matches_pool(
             )
             if belief_decision_callback is not None and search._native_actor_submit is None:
                 raise RuntimeError("belief decision collection requires actor-only PolyEnv from integrations/README.md")
+            verified_reply = None
+            if verified_turn_reply is not None:
+                from ..evaluation.verified_turn_reply import VerifiedTurnReply
+
+                if search._native_actor_submit is None:
+                    raise RuntimeError("verified three-turn evaluation requires actor-only PolyEnv from integrations/README.md")
+                verified_reply = VerifiedTurnReply(
+                    (model_a, model_b), search.device, training, seeds, verified_turn_reply,
+                    visible_action_history, value_scale=0.0 if zero_leaf_values else leaf_value_scale,
+                )
             reply = None
             if turn_reply is not None:
                 from ..evaluation.turn_reply import MCTSTurnReply
@@ -2498,9 +2531,14 @@ def evaluate_matches_pool(
                     ((agent_ids == 0) & bool(model_a_uses_mcts))
                     | ((agent_ids == 1) & bool(model_b_uses_mcts))
                 )
+                if verified_reply is not None:
+                    mcts_mask &= verified_reply.search_mask(request, active)
                 raw_policy = raw_value = None
-                accepted_worlds = [] if reply is not None or belief_decision_callback is not None else None
-                if decision_callback is not None or belief_decision_callback is not None:
+                observe_worlds = reply is not None or verified_reply is not None or belief_decision_callback is not None
+                accepted_worlds = [] if observe_worlds else None
+                if decision_callback is not None or (mcts_mask.any() and (
+                    belief_decision_callback is not None or verified_reply is not None
+                )):
                     raw_policy, raw_value = search.direct_policy_value(request, np.flatnonzero(active))
                 try:
                     if raw_only:
@@ -2643,6 +2681,12 @@ def evaluate_matches_pool(
                     started = perf_counter()
                     reply.refine(request, root, active, action_rows, accepted_worlds[-1])
                     reply.stats["refinement_seconds"] += perf_counter() - started
+                label_mask = mcts_mask
+                if verified_reply is not None and accepted_worlds:
+                    started = perf_counter()
+                    approved = verified_reply.refine(request, root, active, action_rows, accepted_worlds[-1], raw_policy)
+                    label_mask = mcts_mask & approved
+                    verified_reply.stats["refinement_seconds"] += perf_counter() - started
                 if plan is not None:
                     started = perf_counter()
                     plan.refine(request, active, action_rows, indices, moves)
@@ -2653,7 +2697,7 @@ def evaluate_matches_pool(
                 ]
                 if belief_decision_callback is not None and accepted_worlds:
                     visits = np.asarray(root["visit_count"])
-                    for row in np.flatnonzero(mcts_mask):
+                    for row in np.flatnonzero(label_mask):
                         if visits[row, action_rows[row]] <= 0:
                             continue
                         legal = np.flatnonzero(request["action_mask"][row])
@@ -2678,6 +2722,12 @@ def evaluate_matches_pool(
                         root,
                         actions,
                     )
+                if training_position_callback is not None:
+                    def read_training_targets() -> np.ndarray:
+                        state_ids = np.ascontiguousarray(request["state_id"], dtype=np.uint64)
+                        return np.asarray(search.pool.belief_targets_numpy(state_ids), dtype=np.int32)
+
+                    training_position_callback(indices, request, active, read_training_targets)
                 candidate_turns = active & (np.asarray(request["agent_id"]) == 0)
                 candidate_decisions[candidate_turns] += 1
                 totals["model_a_decisions"] += float(candidate_turns.sum())
@@ -2700,12 +2750,15 @@ def evaluate_matches_pool(
                     started = perf_counter()
                     reply.advance(request, actions, active)
                     reply.stats["mirror_seconds"] += perf_counter() - started
+                if verified_reply is not None:
+                    started = perf_counter()
+                    verified_reply.advance(request, actions, active)
+                    verified_reply.stats["mirror_seconds"] += perf_counter() - started
                 if plan is not None:
                     started = perf_counter()
                     plan.advance(request, actions, active)
                     plan.stats["mirror_seconds"] += perf_counter() - started
-                # Masking a failed pair may leave only raw turns this tick.
-                # No hypotheses were submitted when the search mask is empty.
+                # Raw-only ticks have no submitted beliefs to advance.
                 if not mcts_mask.any():
                     search.step_public_policy(actions, state_ids, request)
                 else:
@@ -2773,6 +2826,10 @@ def evaluate_matches_pool(
                 for name, value in reply.stats.items():
                     key = f"turn_reply_{name}"
                     totals[key] = totals.get(key, 0) + value
+            if verified_reply is not None:
+                for name, value in verified_reply.stats.items():
+                    key = f"three_turn_{name}"
+                    totals[key] = totals.get(key, 0) + value
             if plan is not None:
                 for name, value in plan.stats.items():
                     key = f"turn_plan_{name}"
@@ -2823,6 +2880,8 @@ def evaluate_matches_pool(
     totals["belief_conservative_attempts"] = float(
         routing.belief_conservative_attempts
     )
+    totals["belief_action_equivalence_checked_particles"] = float(routing.belief_action_equivalence_checked_particles)
+    totals["belief_action_equivalence_rejected_particles"] = float(routing.belief_action_equivalence_rejected_particles)
     totals["belief_slot_resets"] = float(routing.belief_slot_resets)
     totals["belief_discarded_prefixes"] = 0.0
     totals["mcts_top_actions"] = float(mcts.search_top_actions)

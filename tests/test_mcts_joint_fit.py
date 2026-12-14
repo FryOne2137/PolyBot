@@ -1,0 +1,96 @@
+import numpy as np
+import pytest
+import torch
+
+from polybot.config import ModelConfig, TrainingConfig
+from polybot.models.policy_value_belief import PolicyValueBeliefNet
+from polybot.training.mcts_joint_fit import (
+    fit_joint_mcts_heads,
+    joint_mcts_head_state,
+    load_joint_mcts_head_state,
+)
+from polybot.training.replay_buffer import TrainingExample
+from polybot.training.turn_plan_policy import TurnPlanPolicyTarget
+
+
+def _model_and_target():
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(30)
+        model = PolicyValueBeliefNet(ModelConfig(
+            d_model=16, transformer_layers=1, attention_heads=4, belief_decoder_layers=1,
+            action_encoder_dim=16, action_encoder_heads=4, action_latent_count=4,
+        ))
+        actions = torch.randn(2, 16)
+    with torch.no_grad():
+        anchor = model.shared_action_policy(actions).squeeze(-1).softmax(dim=-1)
+    return model, TurnPlanPolicyTarget(actions, anchor, 1)
+
+
+def _example(*, terminal, hidden):
+    observed = np.zeros((9, 24), dtype=np.int64)
+    observed[:, 0] = 1
+    observed[:, 19] = 2
+    full_map = observed.copy()
+    full_map[4, 19] = 1
+    if hidden:
+        observed[4, 0] = 0
+        observed[4, 19] = 0
+    return TrainingExample(
+        map_tokens=observed, global_features=np.zeros(9, dtype=np.float32),
+        event_features=np.zeros(12, dtype=np.float32), action_categorical=np.zeros((2, 12), dtype=np.int64),
+        action_continuous=np.zeros((2, 4), dtype=np.float32), policy_target=np.zeros(2, dtype=np.float32),
+        full_map_target=full_map, hidden_mask=observed[:, 0] == 0, player_id=0,
+        value_target=1.0 if terminal else float("nan"), value_loss_weight=float(terminal),
+    )
+
+
+def test_joint_mcts_fit_updates_all_three_heads_in_one_step_and_restores_model():
+    model, target = _model_and_target()
+    model.train()
+    model.map_transformer.eval()
+    model.shared_action_policy.requires_grad_(False)
+    initial = {name: tensor.clone() for name, tensor in model.state_dict().items()}
+    modes = [module.training for module in model.modules()]
+    requires_grad = [parameter.requires_grad for parameter in model.parameters()]
+    aux = [_example(terminal=True, hidden=False), _example(terminal=False, hidden=True)]
+
+    proposal, report = fit_joint_mcts_heads(
+        model, [target], aux, TrainingConfig(map_size=3), updates=1, batch_size=1, learning_rate=1e-3, seed=7,
+    )
+    assert proposal is not None
+    assert report["updates"] == report["policy_updates"] == report["value_updates"] == report["belief_updates"] == 1
+    assert report["terminal_value_examples"] == report["hidden_belief_examples"] == 1
+    for role, prefix in (("policy", "shared_action_policy."), ("value", "value_head."), ("belief", "belief_")):
+        assert np.isfinite(report[f"mean_{role}_loss"])
+        assert any(not torch.equal(initial[name], output) for name, output in proposal.items()
+                   if name.startswith(prefix))
+    for name, tensor in model.state_dict().items():
+        torch.testing.assert_close(tensor, initial[name], rtol=0, atol=0)
+    assert [module.training for module in model.modules()] == modes
+    assert [parameter.requires_grad for parameter in model.parameters()] == requires_grad
+
+    load_joint_mcts_head_state(model, proposal)
+    for name, tensor in model.state_dict().items():
+        torch.testing.assert_close(tensor, proposal.get(name, initial[name]), rtol=0, atol=0)
+
+
+def test_joint_mcts_requires_a_terminal_target_to_fit():
+    model, target = _model_and_target()
+    proposal, report = fit_joint_mcts_heads(
+        model, [target], [_example(terminal=False, hidden=True)], TrainingConfig(map_size=3),
+        updates=1, batch_size=1, learning_rate=1e-3, seed=7,
+    )
+    assert proposal is None and report["updates"] == 0
+    assert report["reason"] == "insufficient_joint_training_labels"
+
+
+def test_joint_mcts_malformed_snapshot_does_not_change_any_head():
+    model, _ = _model_and_target()
+    initial = joint_mcts_head_state(model)
+    malformed = {name: torch.zeros_like(tensor) for name, tensor in initial.items()}
+    malformed["value_head.0.bias"] = torch.zeros(1)
+    with pytest.raises(ValueError, match="value_head.0.bias"):
+        load_joint_mcts_head_state(model, malformed)
+    current = joint_mcts_head_state(model)
+    for name, tensor in current.items():
+        torch.testing.assert_close(tensor, initial[name], rtol=0, atol=0)

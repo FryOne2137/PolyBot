@@ -13,6 +13,63 @@ def _play_public(search, request, action):
     assert request["action_valid"][0]
 
 
+@pytest.mark.parametrize("skip_failed_fixed_pairs", [False, True])
+def test_native_fixed_map_evaluation_can_isolate_a_belief_failure(monkeypatch, skip_failed_fixed_pairs):
+    from polybot.training import routed_self_play_pool as routed
+
+    model = PolicyValueBeliefNet(ModelConfig(
+        d_model=16, transformer_layers=1, attention_heads=4, belief_decoder_layers=1,
+        action_encoder_dim=16, action_encoder_heads=4, action_latent_count=4,
+    )).eval()
+    search_with_recovery = routed._evaluation_search_with_recovery
+    searches = 0
+
+    def fail_one_pair(search, request, active, **kwargs):
+        nonlocal searches
+        searches += 1
+        if searches == 2:
+            raise routed.BeliefRecoveryRequired(np.array([0]), "test fixed-map belief mismatch")
+        if searches > 2:
+            np.testing.assert_array_equal(active, [False, False, True, True])
+        return search_with_recovery(search, request, active, **kwargs)
+
+    def conservative_beliefs(search, request, rows, particle_count, *_args):
+        return search._actor_conservative_particles(request, rows, particle_count)
+
+    monkeypatch.setattr(routed, "_evaluation_search_with_recovery", fail_one_pair)
+    monkeypatch.setattr(RoutedPoolSearch, "_actor_particles", conservative_beliefs)
+    games, actions = [], []
+    summary = routed.evaluate_matches_pool(
+        model, model, TrainingConfig(device="cpu", max_moves=2),
+        MCTSConfig(simulations=2, particles=1), 4, num_threads=1, max_envs=4, belief_retries=0,
+        map_seeds=(1827452149, 1827452149, 1827452150, 1827452150),
+        replace_failed_pairs=False, skip_failed_fixed_pairs=skip_failed_fixed_pairs,
+        model_b_uses_mcts=False, game_callback=games.append,
+        action_callback=lambda _indices, _request, choices: actions.append(choices.copy()),
+    )
+    assert not summary["valid"]
+    assert summary["planned_games"] == 4
+    assert summary["discarded_evaluation_pairs"] == 1
+    assert summary["evaluation_replacement_events"] == []
+    if skip_failed_fixed_pairs:
+        assert summary["partial_evaluation"]
+        assert summary["completed_games"] == len(games) == 2
+        assert summary["evaluated_map_seeds"] == [1827452150] * 2
+        assert summary["evaluation_skipped_pair_events"][0]["game_indices"] == [0, 1]
+        assert summary["evaluation_skipped_pair_events"][0]["moves"] == [1, 1]
+        assert [(game["map_seed"], game["model_a_player"]) for game in games] == [
+            (1827452150, 0), (1827452150, 1),
+        ]
+        assert len(actions) == 2
+        assert np.all(actions[0] >= 0)
+        assert np.all(actions[1][:2] == -1)
+        assert np.all(actions[1][2:] >= 0)
+    else:
+        assert summary["completed_games"] == 0
+        assert not games
+        assert len(actions) == 1
+
+
 def test_hidden_opponent_move_cannot_change_routed_leaf():
     model = PolicyValueBeliefNet(ModelConfig(
         d_model=16, transformer_layers=1, attention_heads=4, belief_decoder_layers=1,

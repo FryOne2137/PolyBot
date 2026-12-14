@@ -128,6 +128,36 @@ def test_native_budget_benchmark_retains_valid_comparison_if_one_budget_fails(mo
     assert report["comparisons_vs_raw"]["mcts_4_1"]["terminal_score_gain"] == 0.0
 
 
+def test_native_budget_benchmark_keeps_common_terminal_maps_after_skipping_a_pair(monkeypatch):
+    def run(model_a, model_b, training, mcts, games, *, game_callback, **options):
+        searches = options["model_a_uses_mcts"]
+        skips_pair = searches and mcts.particles == 2
+        assert not options["replace_failed_pairs"]
+        if searches:
+            assert options["skip_failed_fixed_pairs"]
+        for index, seed in enumerate(options["map_seeds"]):
+            if skips_pair and seed == 17:
+                continue
+            truncated = searches and mcts.simulations == 64 and index == 2
+            score = 0.5 if not searches or seed == 47 else float(mcts.simulations != 64)
+            game_callback(_game(seed, index % 2, score, truncated=truncated))
+        return {"valid": not skips_pair, "partial_evaluation": skips_pair}
+
+    monkeypatch.setattr(mcts_benchmark, "evaluate_matches_pool", run)
+    report = mcts_benchmark.evaluate_mcts_budget(
+        None, None, None, MCTSConfig(), (17, 23, 31, 47),
+    )
+
+    assert not report["valid"]
+    assert report["common_terminal_map_seeds"] == [31, 47]
+    assert report["common_terminal_games_per_arm"] == 4
+    assert report["arms"]["mcts_32_2"]["terminal_games"] == 6
+    comparisons = report["comparisons_vs_raw"]
+    assert comparisons["mcts_32_2"]["score_gain"] is None
+    assert comparisons["mcts_32_2"]["common_terminal_score_gain"] == 0.25
+    assert comparisons["mcts_64_4"]["common_terminal_score_gain"] == -0.25
+
+
 def test_native_budget_benchmark_rejects_differing_leaf_scales():
     with pytest.raises(ValueError, match="same leaf value scale"):
         mcts_benchmark.evaluate_mcts_budget(

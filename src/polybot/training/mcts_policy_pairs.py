@@ -59,6 +59,7 @@ class _PairCollector(PublicGameMirrors):
         self.settings = settings
         self.game_offset = game_offset
         self.samples: list[dict[int, _Pair]] = [{} for _ in seeds]
+        self.action_prefixes: list[list[int]] = [[] for _ in seeds]
         self.seen = Counter()
         self.rngs = [np.random.default_rng(random_stream_seed(training.seed, int(seed), game_offset + row))
                      for row, seed in enumerate(seeds)]
@@ -74,6 +75,8 @@ class _PairCollector(PublicGameMirrors):
         active = np.zeros(len(self.seeds), dtype=bool)
         global_actions[indices[playing]] = actions[playing]
         active[indices[playing]] = True
+        for index in indices[playing]:
+            self.action_prefixes[index].append(int(global_actions[index]))
         self._advance_mirrors(global_actions, active)
 
     def capture(self, context, request, row, raw_action, search_action, completed_maps):
@@ -194,7 +197,8 @@ def collect_mcts_policy_pairs(candidate, opponent, training, mcts, maps, *, sett
     if batch_size < 2 or history < 0:
         raise ValueError("MCTS policy collection requires at least two slots and nonnegative history")
     options.update(
-        replace_failed_pairs=False, model_a_uses_mcts=True, model_b_uses_mcts=False,
+        replace_failed_pairs=False, skip_failed_fixed_pairs=True,
+        model_a_uses_mcts=True, model_b_uses_mcts=False,
         model_a_label="policy teacher", model_b_label="raw opponent", game_callback=None, decision_callback=None,
         turn_reply=None,
         turn_plan=None, plan_pair_callback=None, plan_move_callback=None, plan_diagnostic_callback=None,
@@ -215,18 +219,34 @@ def collect_mcts_policy_pairs(candidate, opponent, training, mcts, maps, *, sett
                 completed = int(arena.get("completed_games", 0))
                 valid = bool(arena.get("valid")) and completed == len(schedule)
                 captured = collector.pairs
+                partial = bool(arena.get("partial_evaluation"))
+                if valid:
+                    retained = captured
+                elif partial:
+                    evaluated = set(arena.get("evaluated_map_seeds", ()))
+                    retained = [pair for pair in captured if pair.key[0] in evaluated]
+                else:
+                    retained = []
+                skipped = []
+                for event in arena.get("evaluation_skipped_pair_events", ()):
+                    # Preserve the actual played action prefix for diagnosing
+                    # a later failure without the original network weights.
+                    prefixes = [collector.action_prefixes[index] for index in event["game_indices"]]
+                    skipped.append({**event, "action_prefixes": prefixes})
                 chunks.append({
                     "valid": valid, "map_seeds": schedule[::2], "planned_games": len(schedule),
+                    "partial_evaluation": partial,
                     "completed_games": completed, "truncated_games": arena.get("truncated_games"),
                     "invalid_reason": None if valid else arena.get("invalid_reason", "incomplete collection"),
                     "belief_failure_details": arena.get("belief_failure_details"),
-                    "captured_pairs": len(captured),
+                    "skipped_pair_events": skipped,
+                    "belief_movement_repair_trials": int(arena.get("belief_movement_repair_trials", 0)),
+                    "belief_movement_repaired_roots": int(arena.get("belief_movement_repaired_roots", 0)),
+                    "captured_pairs": len(captured), "retained_pairs": len(retained),
                 })
                 counts.update(collector.counts)
-                if valid:
-                    pairs.extend(captured)
-                else:
-                    counts["discarded_pairs"] += len(captured)
+                pairs.extend(retained)
+                counts["discarded_pairs"] += len(captured) - len(retained)
             outcomes, jobs = {}, []
             for pair in pairs:
                 for particle, branches in enumerate(pair.hypotheses):
@@ -254,7 +274,7 @@ def collect_mcts_policy_pairs(candidate, opponent, training, mcts, maps, *, sett
     examples, labels = _paired_results(
         pairs, outcomes, settings.rollout_repeats, settings.minimum_paired_repeats,
     )
-    valid = any(chunk["valid"] for chunk in chunks)
+    valid = any(chunk["valid"] or (chunk["partial_evaluation"] and chunk["completed_games"] > 0) for chunk in chunks)
     return examples, {
         "valid": valid,
         "reason": ("collection_invalid" if not valid else "collected" if examples else "no_supported_search_moves"),

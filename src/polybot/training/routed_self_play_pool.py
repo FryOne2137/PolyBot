@@ -36,6 +36,7 @@ from ..planning.action_pruning import (
     prune_search_logits,
     restrict_root_policy_to_candidates,
 )
+from ..planning.belief_movement import repair_extra_movement
 from ..planning.turn_reply import TurnReplyConfig
 from .global_mcts_train import _native_leaf_bias
 from .belief_recovery import (
@@ -638,6 +639,8 @@ class SearchCounters:
     belief_resampled_envs: int = 0
     belief_retry_successes: int = 0
     belief_conservative_attempts: int = 0
+    belief_movement_repair_trials: int = 0
+    belief_movement_repaired_roots: int = 0
     belief_slot_resets: int = 0
     belief_discarded_prefixes: int = 0
     engine_action_constraint_queries: int = 0
@@ -768,6 +771,8 @@ def _action_pruning_metrics(counters: SearchCounters) -> Dict[str, float]:
         "root_shield_uniform_fallbacks": float(
             counters.root_shield_uniform_fallbacks
         ),
+        "belief_movement_repair_trials": float(counters.belief_movement_repair_trials),
+        "belief_movement_repaired_roots": float(counters.belief_movement_repaired_roots),
         "selective_mcts_decisions": float(counters.selective_mcts_decisions),
         "direct_policy_decisions": float(counters.direct_policy_decisions),
         "selective_mcts_fraction": float(
@@ -1764,11 +1769,19 @@ class RoutedPoolSearch:
                 fallback_rejected, fallback_details = actor_belief_rejections(
                     self.pool, request, particles[:, :1], check,
                 )
-                remaining = np.flatnonzero(fallback_rejected[:, 0])
+                unresolved = fallback_rejected[:, 0]
+                if unresolved.any():
+                    repaired, trials = repair_extra_movement(
+                        self.pool, request, particles[:, 0], fallback_details,
+                    )
+                    self.counters.belief_movement_repair_trials += trials
+                    self.counters.belief_movement_repaired_roots += int(repaired.sum())
+                    unresolved &= ~repaired
+                remaining = np.flatnonzero(unresolved)
                 if remaining.size:
                     raise BeliefRecoveryRequired(
                         remaining, "Routed SelfPlayPool rejected all actor beliefs and the conservative fallback",
-                        fallback_details,
+                        [item for item in fallback_details if unresolved[int(item["env_id"])]],
                     )
                 self.counters.belief_fallback_rows += int(failed_rows.size)
                 rejected[failed_rows, 0] = False
@@ -2110,8 +2123,11 @@ def _dense_shaped_rewards(
     )
 
 
-def _paired_uncertainty(totals: Dict[str, float], scores: Sequence[float]) -> None:
-    totals["model_a_win_rate"] = totals["model_a_wins"] / max(1.0, totals["games"])
+def _paired_uncertainty(
+    totals: Dict[str, float], scores: Sequence[float], *, games_denominator: float | None = None,
+) -> None:
+    denominator = max(1.0, totals["games"] if games_denominator is None else games_denominator)
+    totals["model_a_win_rate"] = totals["model_a_wins"] / denominator
     totals["model_a_score"] = float(np.mean(scores)) if scores else 0.0
     map_scores = [float(np.mean(scores[index:index + 2])) for index in range(0, len(scores), 2)]
     totals["evaluation_maps"] = float(len(map_scores))
@@ -2129,7 +2145,7 @@ def _paired_uncertainty(totals: Dict[str, float], scores: Sequence[float]) -> No
             0.0,
             totals["model_a_score"] - 1.96 * totals["score_standard_error"],
         )
-    totals["mean_moves"] = totals["moves"] / max(1.0, totals["games"])
+    totals["mean_moves"] = totals["moves"] / denominator
     totals["mean_model_a_particles"] = (
         totals["model_a_particles"] / max(1.0, totals["model_a_decisions"])
     )
@@ -2238,6 +2254,7 @@ def evaluate_matches_pool(
     map_seeds: Sequence[int] | None = None,
     excluded_map_seeds: Sequence[int] = (),
     replace_failed_pairs: bool = True,
+    skip_failed_fixed_pairs: bool = False,
     max_envs: int = 128,
     game_callback: GameCallback | None = None,
     action_callback: ActionCallback | None = None,
@@ -2278,6 +2295,11 @@ def evaluate_matches_pool(
     recovery replacement.  Callers use it to keep an invalid evaluation pair
     from being silently replaced with a map used by any training collection.
 
+    ``skip_failed_fixed_pairs`` keeps evaluating the remaining fixed maps after
+    belief recovery fails. Both seats are excluded from the result. Skipping
+    any pair makes the result invalid for strict admission, while finished
+    pairs are still returned to the caller.
+
     ``action_callback`` observes the public positions and chosen action IDs
     before each step in fixed-pair evaluation, without extra inference.
 
@@ -2303,6 +2325,8 @@ def evaluate_matches_pool(
         raise ValueError("prior_scale must be finite and non-negative")
     if belief_action_mode not in {"strict", "root_shield"}:
         raise ValueError("belief_action_mode must be 'strict' or 'root_shield'")
+    if skip_failed_fixed_pairs and replace_failed_pairs:
+        raise ValueError("skipping failed fixed pairs requires replace_failed_pairs=False")
     raw_only = not (model_a_uses_mcts or model_b_uses_mcts)
     if action_callback is not None and replace_failed_pairs:
         raise ValueError("action collection requires fixed pairs")
@@ -2380,6 +2404,7 @@ def evaluate_matches_pool(
     invalid_evaluation_attempts = 0
     replacement_pair_cursor = 0
     replacement_events: list[Dict[str, Any]] = []
+    skipped_pair_events: list[Dict[str, Any]] = []
     used_evaluation_seeds = (
         set(int(seed) for seed in fixed_map_seeds)
         if fixed_map_seeds is not None
@@ -2450,6 +2475,7 @@ def evaluate_matches_pool(
                 )
             request = search.reset(seeds, assignments)
             done = np.zeros(count, dtype=bool)
+            skipped = np.zeros(count, dtype=bool)
             moves = np.zeros(count, dtype=np.int32)
             candidate_decisions = np.zeros(count, dtype=np.int32)
             candidate_particles = np.zeros(count, dtype=np.int32)
@@ -2503,7 +2529,10 @@ def evaluate_matches_pool(
                         evaluation_position_recovery_cycles += len(recovery_failures)
                 except BeliefRecoveryRequired as error:
                     evaluation_position_recovery_cycles += belief_recovery_cycles
-                    pair_rows = _evaluation_pair_rows(error.env_ids, count)
+                    failed_rows = error.env_ids
+                    if skip_failed_fixed_pairs:
+                        failed_rows = [env for env in error.env_ids if 0 <= env < count and active[env]]
+                    pair_rows = _evaluation_pair_rows(failed_rows, count)
                     if pair_rows.size == 0:
                         # A malformed diagnostic must not abort a multi-hour
                         # gate. Restart the first still-active pair instead.
@@ -2512,6 +2541,22 @@ def evaluate_matches_pool(
                     pair_starts = pair_rows[::2]
                     invalid_evaluation_attempts += int(error.env_ids.size)
                     discarded_evaluation_pairs += int(pair_starts.size)
+                    failure_details = {
+                        "message": str(error), "env_ids": error.env_ids.tolist(),
+                        "map_seeds": [int(seeds[row]) for row in pair_rows],
+                        "moves": [int(moves[row]) for row in pair_rows],
+                        "diagnostics": list(error.diagnostics)[:16],
+                    }
+                    if skip_failed_fixed_pairs:
+                        skipped_pair_events.append({
+                            **failure_details, "game_indices": indices[pair_rows].tolist(),
+                        })
+                        skipped[pair_rows] = True
+                        done[pair_rows] = True
+                        totals["model_a_decisions"] -= float(candidate_decisions[pair_rows].sum())
+                        progress.update(int((~progress_counted[pair_rows]).sum()))
+                        progress_counted[pair_rows] = True
+                        continue
                     if (
                         not replace_failed_pairs
                         or discarded_evaluation_pairs
@@ -2530,10 +2575,7 @@ def evaluate_matches_pool(
                             invalid_attempts=invalid_evaluation_attempts,
                             discarded_pairs=discarded_evaluation_pairs,
                             replacement_events=replacement_events,
-                            failure_details={"message": str(error), "env_ids": error.env_ids.tolist(),
-                                "map_seeds": [int(seeds[row]) for row in pair_rows],
-                                "moves": [int(moves[row]) for row in pair_rows],
-                                "diagnostics": list(error.diagnostics)[:16]},
+                            failure_details=failure_details,
                         )
 
                     already_counted = int(progress_counted[pair_rows].sum())
@@ -2662,7 +2704,9 @@ def evaluate_matches_pool(
                     started = perf_counter()
                     plan.advance(request, actions, active)
                     plan.stats["mirror_seconds"] += perf_counter() - started
-                if raw_only:
+                # Masking a failed pair may leave only raw turns this tick.
+                # No hypotheses were submitted when the search mask is empty.
+                if not mcts_mask.any():
                     search.step_public_policy(actions, state_ids, request)
                 else:
                     search.pool.step_into_checked(actions, state_ids, request)
@@ -2685,6 +2729,8 @@ def evaluate_matches_pool(
                     progress_counted[env] = True
                     progress.update(1)
             for env, game_index in enumerate(indices):
+                if skipped[env]:
+                    continue
                 record = records.get(env)
                 winner = int(record["winner_player"]) if record is not None else -1
                 game_moves = int(record["moves"]) if record is not None else int(moves[env])
@@ -2736,14 +2782,19 @@ def evaluate_matches_pool(
                 draws=int(totals["draws"]),
                 losses=int(totals["model_a_losses"]),
             )
-    _paired_uncertainty(totals, scores)
-    totals["valid"] = 1.0
+    _paired_uncertainty(totals, scores, games_denominator=len(scores))
+    totals["valid"] = float(not skipped_pair_events)
     totals["completed_games"] = float(len(scores))
     totals["planned_games"] = float(games)
-    totals["invalid_evaluations"] = 0.0
+    totals["invalid_evaluations"] = float(bool(skipped_pair_events))
     totals["discarded_evaluation_pairs"] = float(discarded_evaluation_pairs)
     totals["invalid_evaluation_attempts"] = float(invalid_evaluation_attempts)
     totals["evaluation_replacement_events"] = replacement_events
+    if skipped_pair_events:
+        totals["partial_evaluation"] = True
+        totals["invalid_reason"] = "belief recovery failed on some fixed paired maps"
+        totals["belief_failure_details"] = skipped_pair_events[0]
+        totals["evaluation_skipped_pair_events"] = skipped_pair_events
     totals["evaluated_map_seeds"] = [
         int(row["map_seed"]) for row in completed_game_rows
     ]

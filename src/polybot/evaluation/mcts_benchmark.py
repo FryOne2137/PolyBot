@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from math import sqrt
@@ -137,7 +138,7 @@ def run_paired_pool_arm(model_a, model_b, training, mcts, map_seeds, **pool_opti
         },
     )
     report = {**result, "elapsed_seconds": perf_counter() - started}
-    if result["valid"]:
+    if result["valid"] or result.get("partial_evaluation"):
         terminal_scores = [game["score_a"] for game in rows if not game["truncated"]]
         report.update(
             terminal_games=len(terminal_scores),
@@ -147,6 +148,21 @@ def run_paired_pool_arm(model_a, model_b, training, mcts, map_seeds, **pool_opti
             truncated_games=len(rows) - len(terminal_scores),
         )
     return report, rows
+
+
+def _terminal_map_scores(result, games):
+    """Keep only maps with one terminal result from each seat."""
+    if not (result["valid"] or result.get("partial_evaluation")):
+        return {}
+    by_seed = defaultdict(list)
+    for row in games:
+        by_seed[int(row["map_seed"])].append(row)
+    return {
+        seed: sum(float(row["score_a"]) for row in rows) / 2
+        for seed, rows in by_seed.items()
+        if len(rows) == 2 and {int(row["model_a_player"]) for row in rows} == {0, 1}
+        and not any(row["truncated"] for row in rows)
+    }
 
 
 def evaluate_mcts_budget(
@@ -161,7 +177,8 @@ def evaluate_mcts_budget(
     The budget is the total simulations split across particles. A terminal
     pair counts only if both policies finish both seats on that map. The
     common terminal results additionally require every tested budget to finish
-    both seats, so their gains are comparable on the same board subset.
+    both seats, so their gains are comparable on the same board subset even
+    after the full schedule becomes invalid due to exhausted belief recovery.
     """
     schedule = _map_schedule(map_seeds)
     if not 0 <= leaf_value_scale <= 1:
@@ -182,15 +199,20 @@ def evaluate_mcts_budget(
         model_a, model_b, training, mcts, schedule,
         **{**options, "model_a_label": f"{label} raw control", "model_a_uses_mcts": False},
     )
-    arms, comparisons, arm_games, budget_settings = {}, {}, {}, {}
+    arms, comparisons, budget_settings = {}, {}, {}
+    terminal_scores = {"raw": _terminal_map_scores(raw, raw_games)}
     for simulations, particles in budgets:
         name = f"mcts_{simulations}_{particles}"
         budget = replace(mcts, simulations=simulations, particles=particles)
         arm, games = run_paired_pool_arm(
             model_a, model_b, training, budget, schedule,
-            **{**options, "model_a_label": f"{label} {simulations}/{particles}", "model_a_uses_mcts": True},
+            **{
+                **options, "model_a_label": f"{label} {simulations}/{particles}",
+                "model_a_uses_mcts": True, "skip_failed_fixed_pairs": True,
+            },
         )
-        arms[name], arm_games[name] = arm, games
+        arms[name] = arm
+        terminal_scores[name] = _terminal_map_scores(arm, games)
         budget_settings[name] = {"total_simulations": simulations, "particles": particles}
         comparison = paired_search_gain(
             schedule, raw, arm, raw_games, games, candidate_name=name,
@@ -205,16 +227,9 @@ def evaluate_mcts_budget(
         comparisons[name] = comparison
 
     valid = all(comparison["valid"] for comparison in comparisons.values())
-    common_terminal_seeds = []
-    if valid:
-        truncated_seeds = {
-            int(game["map_seed"])
-            for games in (raw_games, *arm_games.values()) for game in games if game["truncated"]
-        }
-        common_terminal_seeds = [seed for seed in schedule if seed not in truncated_seeds]
-    common_terminal_set = set(common_terminal_seeds)
-    for comparison in comparisons.values():
-        gains = [pair["gain"] for pair in comparison["paired_maps"] if pair["map_seed"] in common_terminal_set]
+    common_terminal_seeds = [seed for seed in schedule if all(seed in scores for scores in terminal_scores.values())]
+    for name, comparison in comparisons.items():
+        gains = [terminal_scores[name][seed] - terminal_scores["raw"][seed] for seed in common_terminal_seeds]
         comparison["common_terminal_score_gain"] = sum(gains) / len(gains) if gains else None
 
     return {
@@ -224,6 +239,7 @@ def evaluate_mcts_budget(
         "arms": arms,
         "comparisons_vs_raw": comparisons,
         "common_terminal_map_seeds": common_terminal_seeds,
+        "common_terminal_games_per_arm": 2 * len(common_terminal_seeds),
         "configuration": {"budgets": budget_settings, "leaf_value_scale": leaf_value_scale},
     }
 

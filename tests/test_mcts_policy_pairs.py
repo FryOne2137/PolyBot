@@ -87,6 +87,34 @@ def test_policy_collection_keeps_other_chunks_and_pairs_seeds_with_each_hypothes
     assert candidate.training and not opponent.training
 
 
+def test_policy_collection_keeps_the_other_map_in_a_partially_failed_chunk(monkeypatch):
+    models = torch.nn.Linear(4, 1), torch.nn.Linear(4, 1)
+    settings = SimpleNamespace(positions_per_game=1, hypotheses=1, rollout_repeats=3, rollout_max_actions=20,
+                               rollout_temperature=0.5, minimum_paired_repeats=3)
+    target = _target()
+
+    def play(*args, **kwargs):
+        assert kwargs["skip_failed_fixed_pairs"] and not kwargs["replace_failed_pairs"]
+        collector = kwargs["belief_decision_callback"].__self__
+        for index, seed in ((0, 91), (2, 92)):
+            branches = (SimpleNamespace(terminal=-1), SimpleNamespace(terminal=1))
+            collector.samples[index][0] = policy._Pair((seed, index, 0, 3), 10, 11, target, (branches,))
+        kwargs["action_callback"](np.arange(4), {}, np.array([4, 7, 0, 0]))
+        return {
+            "valid": False, "partial_evaluation": True, "completed_games": 2, "evaluated_map_seeds": [92],
+            "evaluation_skipped_pair_events": [{"game_indices": [0, 1]}],
+        }
+
+    monkeypatch.setattr(policy, "evaluate_matches_pool", play)
+    examples, report = policy.collect_mcts_policy_pairs(
+        *models, TrainingConfig(), MCTSConfig(), [91, 92], settings=settings, pool_options={"max_envs": 4},
+    )
+    assert examples == [target] and report["target_map_seeds"] == [92]
+    assert report["valid"] and report["counts"]["discarded_pairs"] == 1
+    result, = report["arena_chunks"]
+    assert result["skipped_pair_events"][0]["action_prefixes"] == [[4], [7]]
+
+
 def test_reservoir_replaces_opening_example_and_preserves_it_after_failed_capture(monkeypatch):
     legal = np.array([10, 11], dtype=np.int32)
     tiles = np.zeros((1, 24), dtype=np.int32)

@@ -32,6 +32,7 @@ class MCTSPolicyCurriculum:
     rollout_repeats: int = 3
     rollout_temperature: float = 0.5
     rollout_max_actions: int = 1600
+    rollout_batch_size: int | None = None
     minimum_paired_repeats: int = 3
     minimum_positive_positions: int = 12
     policy_updates: int = 96
@@ -45,6 +46,8 @@ class MCTSPolicyCurriculum:
         if min(self.positions_per_game, self.hypotheses, self.rollout_repeats, self.rollout_max_actions,
                self.minimum_positive_positions, self.policy_updates) < 1:
             raise ValueError("native MCTS policy and rollout budgets must be positive")
+        if self.rollout_batch_size is not None and self.rollout_batch_size < 1:
+            raise ValueError("terminal rollout batch size must be positive")
         if not 2 <= self.minimum_paired_repeats <= self.hypotheses * self.rollout_repeats:
             raise ValueError("paired continuation budget cannot meet the label threshold")
         if not np.isfinite(self.rollout_temperature) or self.rollout_temperature <= 0:
@@ -79,7 +82,15 @@ def _policy_replay(path, identity, examples, map_seeds, training_maps, capacity=
         if seed not in training_maps:
             raise ValueError("policy target does not belong to this round's collection maps")
         with BytesIO() as data:
-            np.savez_compressed(data, actions=row.actions.numpy(), probability=row.probability.numpy(), index=row.index)
+            comparison = {}
+            if row.comparison_index is not None:
+                comparison = {
+                    "comparison_index": row.comparison_index, "preference": row.preference,
+                    "preference_weight": row.preference_weight,
+                }
+            np.savez_compressed(
+                data, actions=row.actions.numpy(), probability=row.probability.numpy(), index=row.index, **comparison,
+            )
             payloads.append((identity, int(seed), data.getvalue()))
     with closing(sqlite3.connect(path, timeout=30)) as database, database:
         database.execute("""
@@ -104,8 +115,14 @@ def _policy_replay(path, identity, examples, map_seeds, training_maps, capacity=
     targets, maps = [], set()
     for seed, payload in rows:
         with np.load(BytesIO(payload), allow_pickle=False) as data:
+            comparison = {}
+            if "comparison_index" in data:
+                comparison = {
+                    "comparison_index": int(data["comparison_index"]), "preference": float(data["preference"]),
+                    "preference_weight": float(data["preference_weight"]),
+                }
             targets.append(TurnPlanPolicyTarget(
-                torch.from_numpy(data["actions"]), torch.from_numpy(data["probability"]), int(data["index"]),
+                torch.from_numpy(data["actions"]), torch.from_numpy(data["probability"]), int(data["index"]), **comparison,
             ))
         maps.add(seed)
     return targets, maps
@@ -202,6 +219,7 @@ def run_mcts_policy_round(
     }
     if joint:
         report["verified_turn_reply"] = asdict(verified_turn_reply)
+        report["replay_preferences"] = sum(row.comparison_index is not None for row in replay)
         auxiliary = joint_aux_replay(seed_ledger, identity, auxiliary if valid else [], collection_maps)
         report["auxiliary_replay_targets"] = len(auxiliary)
         report["auxiliary_terminal_value_targets"] = sum(row.value_loss_weight > 0 for row in auxiliary)

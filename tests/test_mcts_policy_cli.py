@@ -32,6 +32,8 @@ def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(tmp_pat
             config = pool_options["verified_turn_reply"]
             assert replay_identity["pool"]["verified_turn_reply"] == asdict(config)
             assert (config.max_reply_actions, config.max_next_turn_actions, config.min_gain) == (70, 40, 0.05)
+            assert settings.rollout_batch_size == 16 and pool_options["max_envs"] == 4
+            assert "rollout_batch_size" not in replay_identity and "rollout_batch_size" not in pool_options
         else:
             assert "verified_turn_reply" not in replay_identity["pool"]
         assert seed_ledger == (tmp_path / "replay" / "maps.sqlite").resolve()
@@ -60,7 +62,8 @@ def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(tmp_pat
         "--search-top-actions", "5", "--value-scale", "0.125",
     ]
     if three_turn:
-        args.extend(("--three-turn", "--three-turn-reply-max-actions", "70", "--three-turn-next-max-actions", "40"))
+        args.extend(("--three-turn", "--three-turn-reply-max-actions", "70", "--three-turn-next-max-actions", "40",
+                     "--rollout-batch-size", "16"))
     else:
         args.extend(("--simulations", "16"))
     script.main(args)

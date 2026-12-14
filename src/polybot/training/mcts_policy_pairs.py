@@ -1,9 +1,10 @@
-"""Distil native MCTS moves supported by matched terminal continuations."""
+"""Learn from native MCTS comparisons and matched terminal continuations."""
 
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from time import perf_counter
 
 import numpy as np
 import torch
@@ -138,7 +139,8 @@ class _PairCollector(PublicGameMirrors):
             self.counts["unavailable_pairs"] += 1
             return
         # Encode on the live public packet, independent of which particle won.
-        target = encode_policy_target(self.candidate, self.training, request, row, search_action)
+        comparison = {"comparison_action_id": raw_action} if self.require_all_hypotheses else {}
+        target = encode_policy_target(self.candidate, self.training, request, row, search_action, **comparison)
         key = (int(context["map_seed"]), self.game_offset + index, player, int(context["move"]))
         self.counts["reservoir_replacements"] += int(slot in self.samples[index])
         self.samples[index][slot] = _Pair(key, int(raw_action), int(search_action), target, tuple(hypotheses))
@@ -207,7 +209,25 @@ def _auxiliary_counts(examples):
     }
 
 
-def _paired_results(pairs, outcomes, repeats, minimum_paired_repeats):
+def _preference_label(pair, gains_by_hypothesis, wins, losses, repeats):
+    # Give each world equal weight even if more continuations reach the end
+    # in one world. Opposite preferences across worlds veto the label.
+    by_world = np.asarray([np.mean(group) for group in gains_by_hypothesis])
+    if (by_world > 0).any() and (by_world < 0).any():
+        return None, "conflicting_hypotheses"
+    gain = float(by_world.mean())
+    vote_margin = wins - losses
+    if max(wins, losses) < 2 or gain * vote_margin <= 0:
+        return None, "branch_advantage_unconfirmed"
+    # Keep the direction as a hard label. Confidence stays separate so a
+    # noisy win never teaches the policy to raise the losing move's score.
+    return replace(
+        pair.target, preference=float(gain > 0),
+        preference_weight=(abs(gain) / 2.0) * abs(vote_margin) / (len(gains_by_hypothesis) * repeats),
+    ), ("search_advantage_confirmed" if gain > 0 else "raw_advantage_confirmed")
+
+
+def _paired_results(pairs, outcomes, repeats, minimum_paired_repeats, *, learn_preferences=False):
     examples, report = [], []
     for pair in pairs:
         gains_by_hypothesis, outcomes_by_hypothesis = [], []
@@ -223,19 +243,26 @@ def _paired_results(pairs, outcomes, repeats, minimum_paired_repeats):
         gains = [gain for group in gains_by_hypothesis for gain in group]
         wins = sum(gain > 0 for gain in gains)
         losses = sum(gain < 0 for gain in gains)
+        target = None
         if len(gains) < minimum_paired_repeats or not all(gains_by_hypothesis):
             reason = "insufficient_complete_rollouts"
+        elif learn_preferences:
+            target, reason = _preference_label(pair, gains_by_hypothesis, wins, losses, repeats)
         elif wins < 2 or wins <= losses or sum(gains) <= 0 or any(sum(group) < 0 for group in gains_by_hypothesis):
             reason = "search_advantage_unconfirmed"
         else:
             reason = "search_advantage_confirmed"
-            examples.append(pair.target)
+            target = pair.target
+        if target is not None:
+            examples.append(target)
         report.append({
             "map_seed": pair.key[0], "game_index": pair.key[1], "seat": pair.key[2], "move": pair.key[3],
             "raw_action_id": pair.raw_action, "mcts_action_id": pair.search_action,
             "terminal_scores_by_hypothesis": outcomes_by_hypothesis,
             "completed_repeats": len(gains), "mcts_better_repeats": wins, "raw_better_repeats": losses,
             "mean_wdl_gain": float(np.mean(gains)) if gains else None, "reason": reason,
+            **({"preference": target.preference, "preference_weight": target.preference_weight}
+               if learn_preferences and target is not None else {}),
         })
     return examples, report
 
@@ -253,6 +280,7 @@ def collect_mcts_policy_pairs(
     An auxiliary sink additionally receives live observations with real
     win/draw/loss labels and training-only hidden map targets.
     """
+    collection_started = perf_counter()
     maps = tuple(maps)
     if not maps or len(_map_seeds(maps)) != len(maps) or len(training.player_tribes) != 2:
         raise ValueError("MCTS policy collection requires distinct paired maps and two players")
@@ -267,9 +295,12 @@ def collect_mcts_policy_pairs(
     if three_turn and settings.hypotheses != 2:
         raise ValueError("verified three-turn policy labels require both search hypotheses")
     num_envs = options.pop("num_envs", 8)
-    batch_size = int(options.setdefault("max_envs", num_envs))
+    num_envs = int(options.setdefault("max_envs", num_envs))
+    rollout_batch_size = getattr(settings, "rollout_batch_size", None)
+    if rollout_batch_size is not None and rollout_batch_size < 1:
+        raise ValueError("terminal rollout batch size must be positive")
     history = int(options.get("visible_action_history", 0))
-    if batch_size < 2 or history < 0:
+    if num_envs < 2 or history < 0:
         raise ValueError("MCTS policy collection requires at least two slots and nonnegative history")
     if auxiliary_out is not None and auxiliary_positions_per_game < 1:
         raise ValueError("MCTS auxiliary collection requires a positive per-game capacity")
@@ -282,7 +313,8 @@ def collect_mcts_policy_pairs(
     )
     pairs, chunks, counts = [], [], Counter()
     auxiliary_rows = []
-    chunk_size = batch_size - batch_size % 2
+    chunk_size = num_envs - num_envs % 2
+    rollout_seconds = 0.0
     modes = candidate.training, opponent.training
     try:
         candidate.eval()
@@ -294,8 +326,11 @@ def collect_mcts_policy_pairs(
                     candidate, training, schedule, history, settings, start,
                     require_all_hypotheses=three_turn,
                 )
-                options.update(map_seeds=schedule, action_callback=collector.advance,
-                               belief_decision_callback=collector.capture)
+                options.update(map_seeds=schedule, action_callback=collector.advance)
+                if three_turn:
+                    options["belief_comparison_callback"] = collector.capture
+                else:
+                    options["belief_decision_callback"] = collector.capture
                 auxiliary = None
                 if auxiliary_out is not None:
                     auxiliary = _AuxiliaryCollector(training, schedule, auxiliary_positions_per_game, start)
@@ -353,27 +388,45 @@ def collect_mcts_policy_pairs(
                             else:
                                 outcomes[key, branch, repeat] = leaf.terminal
             if jobs:
+                started = perf_counter()
                 outcomes.update(_rollout_values(
                     (candidate, opponent), jobs, seed=training.seed, history=history,
                     temperature=settings.rollout_temperature, max_actions=settings.rollout_max_actions,
-                    batch_size=batch_size, match_max_moves=training.max_moves,
+                    batch_size=rollout_batch_size if rollout_batch_size is not None else num_envs,
+                    match_max_moves=training.max_moves, refill=rollout_batch_size is not None,
                     description="label MCTS policy disagreements",
                 ))
+                rollout_seconds = perf_counter() - started
     finally:
         candidate.train(modes[0])
         opponent.train(modes[1])
 
     examples, labels = _paired_results(
         pairs, outcomes, settings.rollout_repeats, settings.minimum_paired_repeats,
+        learn_preferences=three_turn,
     )
     valid = any(chunk["valid"] or (chunk["partial_evaluation"] and chunk["completed_games"] > 0) for chunk in chunks)
+    mcts_preferred = sum(row["reason"] == "search_advantage_confirmed" for row in labels)
+    raw_preferred = sum(row["reason"] == "raw_advantage_confirmed" for row in labels)
+    elapsed = perf_counter() - collection_started
     report = {
         "valid": valid,
-        "reason": ("collection_invalid" if not valid else "collected" if examples else "no_supported_search_moves"),
+        "reason": (
+            "collection_invalid" if not valid else "collected" if examples else
+            "no_supported_preferences" if three_turn else "no_supported_search_moves"
+        ),
         "map_seeds": list(map(int, maps)), "arena_chunks": chunks, "captured_pairs": len(pairs),
-        "target_map_seeds": [row["map_seed"] for row in labels if row["reason"] == "search_advantage_confirmed"],
+        "target_map_seeds": [row["map_seed"] for row in labels
+                             if row["reason"] in ("search_advantage_confirmed", "raw_advantage_confirmed")],
         "targets": len(examples), "completed_paired_repeats": sum(row["completed_repeats"] for row in labels),
         "counts": dict(counts), "pairs": labels,
+        "mcts_preferred": mcts_preferred, "raw_preferred": raw_preferred,
+        "elapsed_seconds": elapsed, "verified_per_hour": 3600 * len(examples) / elapsed if elapsed > 0 else 0.0,
+        "terminal_rollouts": {
+            "simulated": len(jobs), "seconds": rollout_seconds,
+            "batch_size": rollout_batch_size if rollout_batch_size is not None else num_envs,
+            "refill": rollout_batch_size is not None,
+        },
     }
     if auxiliary_out is not None:
         auxiliary_out.extend(auxiliary_rows)

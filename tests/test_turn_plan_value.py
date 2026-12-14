@@ -207,3 +207,54 @@ def test_alternate_branches_share_random_streams_even_across_inference_batches(m
                                     seed=2137, history=0, temperature=1.0, max_actions=10,
                                     batch_size=3, match_max_moves=10)
     assert set(results) == {(key, 0, 0)}
+
+
+def test_refilling_continuations_keeps_outcomes_and_reduces_policy_calls(monkeypatch):
+    class World:
+        def __init__(self, length, player):
+            self.remaining = length
+            self.player = player
+
+        def current_player(self):
+            return self.player
+
+        def model_request_numpy(self):
+            return {"actions": {"action_id": [0, 1]}}
+
+        def step_fast(self, action):
+            self.remaining -= 1
+            self.player = 1 - self.player
+            return True, self.remaining == 0, 0.0, action, 1
+
+    class Policy(_Candidate):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def forward(self, *args, **kwargs):
+            self.calls += 1
+            return SimpleNamespace(policy_logits=torch.zeros_like(args[4], dtype=torch.float32))
+
+    def pack(packets, device, events):
+        data = torch.zeros(len(packets), 2)
+        return SimpleNamespace(map_tokens=data, global_features=data, action_categorical=data,
+                               action_continuous=data, event_features=data, action_mask=data == 0)
+
+    monkeypatch.setattr(value, "packets_to_tensors", pack)
+    monkeypatch.setattr(value, "belief_world_events", lambda *args: {})
+    monkeypatch.setattr(value, "_validate_rebuilt_leaf", lambda *args: None)
+    model = Policy()
+    jobs = []
+    for index, length in enumerate([8, 2, 8, 2, 8, 2, 8, 2]):
+        leaf = SimpleNamespace(make_world=lambda n=length: World(n, 1), source_events={}, actions_taken=1)
+        key = 11, index, 1, 3 if index == 6 else 0
+        jobs.extend((key, branch, 0, leaf) for branch in range(2))
+    args = dict(seed=2137, history=0, temperature=1.0, max_actions=10, batch_size=4, match_max_moves=10)
+    fixed = value._rollout_values((model, model), jobs, **args)
+    fixed_calls = model.calls
+    model.calls = 0
+    refilled = value._rollout_values((model, model), jobs, **args, refill=True)
+    assert refilled == fixed
+    assert model.calls < fixed_calls
+    assert len(refilled) == 14  # both branches of the capped game are excluded
+    assert all(refilled[key, 0, repeat] == score for (key, _, repeat), score in refilled.items())

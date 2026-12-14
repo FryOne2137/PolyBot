@@ -19,16 +19,36 @@ class TurnPlanPolicyTarget:
     actions: torch.Tensor
     probability: torch.Tensor
     index: int
+    comparison_index: int | None = None
+    preference: float = 1.0
+    preference_weight: float = 1.0
+
+    def __post_init__(self):
+        if not isinstance(self.index, (int, np.integer)) or not 0 <= self.index < len(self.actions):
+            raise ValueError("the policy target index must identify a legal action")
+        if self.comparison_index is None:
+            return
+        if (not isinstance(self.comparison_index, (int, np.integer))
+                or not 0 <= self.comparison_index < len(self.actions) or self.comparison_index == self.index):
+            raise ValueError("the comparison index must identify a different legal action")
+        if not 0 <= self.preference <= 1 or not 0 < self.preference_weight <= 1:
+            raise ValueError("paired policy targets require a probability in [0, 1] and weight in (0, 1]")
+
+
+def _legal_action_index(legal_ids, action_id):
+    indices = np.flatnonzero(legal_ids == action_id)
+    if len(indices) != 1:
+        raise ValueError("turn plan policy target must identify a unique public legal action")
+    return int(indices[0])
 
 
 @torch.no_grad()
-def encode_policy_target(model, training, packet, row, action_id):
+def encode_policy_target(model, training, packet, row, action_id, *, comparison_action_id=None):
     """Use exactly the observer packet used by the real policy decision."""
     public = compact_actions({name: value[row:row + 1] for name, value in packet.items()})
-    columns = np.flatnonzero(public["action_mask"][0])
-    selected = np.flatnonzero(public["action_id"][0, columns] == action_id)
-    if len(selected) != 1:
-        raise ValueError("turn plan policy target must identify a unique public legal action")
+    legal_ids = public["action_id"][0, public["action_mask"][0].astype(bool)]
+    selected = _legal_action_index(legal_ids, action_id)
+    comparison = None if comparison_action_id is None else _legal_action_index(legal_ids, comparison_action_id)
     tensors = native_batch_to_tensors(
         public, next(model.parameters()).device, training.map_size, training.map_type,
     )
@@ -42,11 +62,11 @@ def encode_policy_target(model, training, packet, row, action_id):
     )
     actions = actions[0, tensors.action_mask[0]]
     policy = model.shared_action_policy(actions).squeeze(-1).float().softmax(dim=-1)
-    return TurnPlanPolicyTarget(actions.detach().cpu().clone(), policy.detach().cpu().clone(), int(selected[0]))
+    return TurnPlanPolicyTarget(actions.detach().cpu().clone(), policy.detach().cpu().clone(), selected, comparison)
 
 
 def anchored_policy_loss(head, batch, device, anchor_weight):
-    """Train on executed planner moves with the incumbent raw policy as an anchor."""
+    """Distil moves or paired preferences with a full legal-policy anchor."""
     actions = pad_sequence([row.actions for row in batch], batch_first=True).to(device)
     anchor = pad_sequence([row.probability for row in batch], batch_first=True).to(device)
     lengths = torch.tensor([len(row.actions) for row in batch], device=device)
@@ -56,7 +76,22 @@ def anchored_policy_loss(head, batch, device, anchor_weight):
     log_prob = F.log_softmax(logits, dim=-1)
     # Padding has zero probability. Mask its log before multiplying.
     anchor_loss = -(anchor * log_prob.masked_fill(~mask, 0)).sum(dim=1).mean()
-    return (1 - anchor_weight) * F.nll_loss(log_prob, targets) + anchor_weight * anchor_loss
+    pair_rows = [index for index, row in enumerate(batch) if row.comparison_index is not None]
+    if pair_rows:
+        pairs = [batch[index] for index in pair_rows]
+        rows = torch.tensor(pair_rows, device=device)
+        comparison = torch.tensor([pair.comparison_index for pair in pairs], device=device)
+        preference = logits.new_tensor([pair.preference for pair in pairs])
+        confidence = logits.new_tensor([pair.preference_weight for pair in pairs])
+        log_odds = logits[rows, targets[rows]] - logits[rows, comparison]
+        pair_loss = F.binary_cross_entropy_with_logits(log_odds, preference, reduction="none")
+        move_loss = F.nll_loss(log_prob, targets, reduction="none")
+        # A low-confidence pair has a smaller gradient even when it is the
+        # only supervised example in the batch.
+        supervised = move_loss.index_copy(0, rows, pair_loss * confidence).mean()
+    else:
+        supervised = F.nll_loss(log_prob, targets)
+    return (1 - anchor_weight) * supervised + anchor_weight * anchor_loss
 
 
 def fit_turn_plan_policy(model, examples, *, updates, batch_size, learning_rate, seed, anchor_weight=0.5):

@@ -44,6 +44,7 @@ class VerifiedTurnReply(PublicGameMirrors):
             belief_retries=0, belief_temperature=0.0,
         )
         self.previous_players = np.full(len(seeds), -1, dtype=np.int32)
+        self.comparison_columns = np.full(len(seeds), -1, dtype=np.int32)
         self.stats = dict.fromkeys((
             "turn_starts", "attempted_roots", "scored_roots", "changed_moves", "unavailable_roots",
             "insufficient_particles", "incomplete_reply_roots", "incomplete_next_turn_roots",
@@ -100,7 +101,8 @@ class VerifiedTurnReply(PublicGameMirrors):
         return []
 
     def refine(self, request, root, active, selected, particles, raw_policy):
-        """Select the native proposal only after all four continuations finish."""
+        """Select a challenger and expose all completed comparisons for labeling."""
+        self.comparison_columns.fill(-1)
         ready = self.search_mask(request, active)
         self.stats["turn_starts"] += int(ready.sum())
         verified = np.zeros(len(selected), dtype=bool)
@@ -173,8 +175,9 @@ class VerifiedTurnReply(PublicGameMirrors):
                 self.stats["incomplete_next_turn_roots"] += 1
                 continue
             self.stats["scored_roots"] += 1
+            row, proposal = pending[i]
+            self.comparison_columns[row] = proposal
             if (scores[:, 1] - scores[:, 0]).mean() > self.config.min_gain:
-                row, proposal = pending[i]
                 selected[row] = proposal
                 verified[row] = True
                 self.stats["changed_moves"] += 1

@@ -32,17 +32,18 @@ class _Branch:
 
 
 @pytest.mark.parametrize(
-    "reply_limit,next_limit,distinct,initial_choice,expected,expected_steps,stat",
+    "reply_limit,next_limit,distinct,initial_choice,challenger_wins,expected,expected_steps,stat",
     [
-        (4, 2, True, 2, 2, 6, "scored_roots"),
-        (4, 2, True, 0, 2, 6, "scored_roots"),  # The native top agrees with raw.
-        (3, 2, True, 2, 0, 3, "incomplete_reply_roots"),
-        (4, 1, True, 2, 0, 5, "incomplete_next_turn_roots"),
-        (4, 2, False, 2, 0, 0, "insufficient_particles"),
+        (4, 2, True, 2, True, 2, 6, "scored_roots"),
+        (4, 2, True, 0, True, 2, 6, "scored_roots"),  # The native top agrees with raw.
+        (4, 2, True, 2, False, 0, 6, "scored_roots"),  # Keep raw but retain the comparison.
+        (3, 2, True, 2, True, 0, 3, "incomplete_reply_roots"),
+        (4, 1, True, 2, True, 0, 5, "incomplete_next_turn_roots"),
+        (4, 2, False, 2, True, 0, 0, "insufficient_particles"),
     ],
 )
 def test_verification_requires_both_moves_to_finish_three_turns_on_two_worlds(
-    monkeypatch, reply_limit, next_limit, distinct, initial_choice, expected, expected_steps, stat,
+    monkeypatch, reply_limit, next_limit, distinct, initial_choice, challenger_wins, expected, expected_steps, stat,
 ):
     observed = np.zeros((3, 24), dtype=np.int32)
     state = {
@@ -94,7 +95,7 @@ def test_verification_requires_both_moves_to_finish_three_turns_on_two_worlds(
             SimpleNamespace(
                 # The final observer is the opponent. Its higher value for
                 # the raw branch means that the native move wins comparison.
-                value=torch.tensor([0.6, -0.5, 0.6, -0.5]),
+                value=(1 if challenger_wins else -1) * torch.tensor([0.6, -0.5, 0.6, -0.5]),
                 policy_logits=torch.ones((len(worlds), 1)),
             ),
         )
@@ -103,9 +104,12 @@ def test_verification_requires_both_moves_to_finish_three_turns_on_two_worlds(
     verified = planner.refine(state, root, np.ones(1, dtype=bool), selected, particles, raw_policy)
     assert selected.tolist() == [expected]
     assert verified.tolist() == [expected != 0] and planner.stats[stat] == 1
+    assert planner.comparison_columns.tolist() == [2 if stat == "scored_roots" else -1]
     assert len({id(branch) for branch in branches}) == (4 if distinct else 2)
     assert all(len(branch.actions) == expected_steps for branch in branches)
     assert planner.stats["simulated_actions"] == len(branches) * expected_steps
+    planner.refine(state, root, np.zeros(1, dtype=bool), selected, particles, raw_policy)
+    assert planner.comparison_columns.tolist() == [-1]
 
 
 def test_planner_searches_only_candidate_turn_starts_with_a_real_choice():

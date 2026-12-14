@@ -1,4 +1,5 @@
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -51,6 +52,11 @@ def test_native_policy_replay_and_arena_never_reuse_the_same_map(tmp_path):
         curriculum._policy_replay(ledger, "a", [target], [first_arena[0]], second)
     assert curriculum._policy_replay(ledger, "b", [], [], second) == ([], set())
     assert curriculum._policy_replay(ledger, "a", [], [], second)[1] == {first[0]}
+    preference = replace(target, comparison_index=0, preference=0.0, preference_weight=0.5)
+    mixed, maps = curriculum._policy_replay(ledger, "a", [preference], [second[0]], second)
+    assert maps == {first[0], second[0]}
+    assert mixed[0].comparison_index is None
+    assert (mixed[1].comparison_index, mixed[1].preference, mixed[1].preference_weight) == (0, 0.0, 0.5)
 
 
 @pytest.mark.parametrize("candidate_wins", [False, True])

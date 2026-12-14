@@ -49,8 +49,11 @@ def _arguments(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argpars
     parser.add_argument("--rollout-repeats", type=int, default=defaults.rollout_repeats)
     parser.add_argument("--rollout-temperature", type=float, default=defaults.rollout_temperature)
     parser.add_argument("--rollout-max-actions", type=int, default=defaults.rollout_max_actions)
+    parser.add_argument("--rollout-batch-size", type=int, default=defaults.rollout_batch_size,
+                        help="Concurrent terminal continuations with refilling; defaults to fixed batches of --num-envs")
     parser.add_argument("--minimum-paired-repeats", type=int, default=defaults.minimum_paired_repeats)
-    parser.add_argument("--minimum-positive-positions", type=int, default=defaults.minimum_positive_positions)
+    parser.add_argument("--minimum-positive-positions", type=int, default=defaults.minimum_positive_positions,
+                        help="Minimum verified replay examples (either preferred move in three-turn mode)")
     parser.add_argument("--policy-updates", type=int, default=defaults.policy_updates,
                         help="Optimizer updates per fit; --three-turn updates policy, value and belief together")
     parser.add_argument("--policy-learning-rate", type=float, default=defaults.policy_learning_rate,
@@ -120,6 +123,9 @@ def _log_three_turn_collection(collection):
     selected = sum(chunk.get("three_turn_changed_moves", 0) for chunk in chunks)
     print(f"MCTS three-turn | attempted={attempted} | completed={scored} | selected={selected} | "
           f"verified={collection['targets']}", flush=True)
+    if "verified_per_hour" in collection:
+        print(f"MCTS preferences | raw={collection['raw_preferred']} | mcts={collection['mcts_preferred']} | "
+              f"verified/hour={collection['verified_per_hour']:.1f}", flush=True)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -141,6 +147,7 @@ def main(argv: list[str] | None = None) -> None:
             minimum_arena_maps=args.minimum_arena_maps, positions_per_game=args.positions_per_game,
             hypotheses=args.hypotheses, rollout_repeats=args.rollout_repeats,
             rollout_temperature=args.rollout_temperature, rollout_max_actions=args.rollout_max_actions,
+            rollout_batch_size=args.rollout_batch_size,
             minimum_paired_repeats=args.minimum_paired_repeats,
             minimum_positive_positions=args.minimum_positive_positions, policy_updates=args.policy_updates,
             policy_learning_rate=args.policy_learning_rate, policy_anchor_weight=args.policy_anchor_weight,

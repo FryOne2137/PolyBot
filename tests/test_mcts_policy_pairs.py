@@ -1,3 +1,4 @@
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -43,10 +44,59 @@ def test_policy_pairs_reject_incomplete_and_conflicting_evidence():
     assert report[0]["reason"] == "insufficient_complete_rollouts"
 
 
+@pytest.mark.parametrize(("world_gains", "reason", "preference"), [
+    (([2, 0, 0], [1, 1, None]), "search_advantage_confirmed", 1.0),
+    (([-2, 0, 0], [-1, -1, None]), "raw_advantage_confirmed", 0.0),
+    (([2, 2, 2], [-1, None, None]), "conflicting_hypotheses", None),
+    (([0, 0, 0], [0, 0, 0]), "branch_advantage_unconfirmed", None),
+    (([2, 2, 2], [None, None, None]), "insufficient_complete_rollouts", None),
+])
+def test_three_turn_policy_labels_both_directions_on_complete_agreeing_worlds(world_gains, reason, preference):
+    pair = policy._Pair((91, 1, 1, 15), 10, 11, replace(_target(), comparison_index=0),
+                        ((None, None), (None, None)))
+    scores = {-2: (1, -1), -1: (1, 0), 0: (1, 1), 1: (0, 1), 2: (-1, 1)}
+    outcomes = {
+        ((*pair.key, world), branch, repeat): score
+        for world, gains in enumerate(world_gains) for repeat, gain in enumerate(gains) if gain is not None
+        for branch, score in enumerate(scores[gain])
+    }
+    examples, report = policy._paired_results([pair], outcomes, 3, 3, learn_preferences=True)
+    assert report[0]["reason"] == reason
+    if preference is None:
+        assert not examples
+    else:
+        target, = examples
+        assert target.index == 1 and target.comparison_index == 0
+        assert target.preference == pytest.approx(preference)
+        assert target.preference_weight == pytest.approx((2 / 3 + 1) / 8)
+
+
+def test_three_turn_collection_routes_raw_wins_into_policy_replay(monkeypatch):
+    models = torch.nn.Linear(4, 1), torch.nn.Linear(4, 1)
+    settings = SimpleNamespace(positions_per_game=1, hypotheses=2, rollout_repeats=3, rollout_max_actions=20,
+                               rollout_temperature=0.5, minimum_paired_repeats=3)
+
+    def play(*args, **kwargs):
+        assert kwargs.get("belief_decision_callback") is None
+        collector = kwargs["belief_comparison_callback"].__self__
+        branches = (SimpleNamespace(terminal=1), SimpleNamespace(terminal=-1))
+        target = replace(_target(), comparison_index=0)
+        collector.samples[0][0] = policy._Pair((91, 0, 0, 3), 10, 11, target, (branches, branches))
+        return {"valid": True, "completed_games": 2}
+
+    monkeypatch.setattr(policy, "evaluate_matches_pool", play)
+    examples, report = policy.collect_mcts_policy_pairs(
+        *models, TrainingConfig(), MCTSConfig(simulations=64, particles=2), [91], settings=settings,
+        pool_options={"max_envs": 2, "verified_turn_reply": object()},
+    )
+    assert report["target_map_seeds"] == [91] and report["raw_preferred"] == 1
+    assert examples[0].preference == 0.0
+
+
 def test_policy_collection_keeps_other_chunks_and_pairs_seeds_with_each_hypothesis(monkeypatch):
     candidate, opponent = torch.nn.Linear(4, 1), torch.nn.Linear(4, 1).eval()
     settings = SimpleNamespace(positions_per_game=1, hypotheses=2, rollout_repeats=2, rollout_max_actions=20,
-                               rollout_temperature=0.5, minimum_paired_repeats=2)
+                               rollout_temperature=0.5, minimum_paired_repeats=2, rollout_batch_size=16)
     target = _target()
     leaf = SimpleNamespace(terminal=None)
     stored = []
@@ -70,6 +120,7 @@ def test_policy_collection_keeps_other_chunks_and_pairs_seeds_with_each_hypothes
         return {"valid": True, "completed_games": games}
 
     def rollout(models, jobs, **kwargs):
+        assert kwargs["batch_size"] == 16 and kwargs["refill"]
         assert [(key, branch, repeat) for key, branch, repeat, _ in jobs] == [
             ((*stored[1].key, particle), branch, repeat)
             for particle in range(2) for repeat in range(2) for branch in range(2)
@@ -87,6 +138,7 @@ def test_policy_collection_keeps_other_chunks_and_pairs_seeds_with_each_hypothes
     assert report["valid"] and report["target_map_seeds"] == [92]
     assert report["arena_chunks"][0]["invalid_reason"] == "belief recovery failed"
     assert report["counts"]["discarded_pairs"] == 1
+    assert report["terminal_rollouts"]["batch_size"] == 16
     assert candidate.training and not opponent.training
 
 

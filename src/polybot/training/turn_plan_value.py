@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
+from itertools import islice
 import json
 import os
 from pathlib import Path
 import tempfile
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -19,6 +22,12 @@ from .flat_experiments import isolated_rng
 from .flat_value import EncodedValuePosition, VALUE_PHASES, fit_paired_value_heads
 from .mcts_exploration import sample_action_weights
 from .mcts_value_replay import _map_seeds
+
+
+if TYPE_CHECKING:
+    from PolyEnv import GameEnv
+
+    from ..planning.turn_plan import TurnPlanLeaf
 
 
 def _capture_key(context):
@@ -54,42 +63,59 @@ def _rollout_rng_seeds(seed, key, repeat):
     return tuple(random_stream_seed(seed, *key, repeat, seat) for seat in (0, 1))
 
 
+@dataclass
+class _Continuation:
+    key: tuple[int, ...]
+    branch: int
+    repeat: int
+    leaf: TurnPlanLeaf
+    world: GameEnv
+    rngs: tuple[np.random.Generator, ...]
+    remaining: int
+
+
 @torch.inference_mode()
 def _rollout_values(models, jobs, *, seed, history, temperature, max_actions, batch_size, match_max_moves=None,
-                    description="label turn-plan continuations"):
+                    description="label turn-plan continuations", refill=False):
+    """Run seeded continuations, optionally refilling finished slots each tick."""
+    if batch_size < 1:
+        raise ValueError("continuation batch size must be positive")
     device = next(models[0].parameters()).device
     outcomes = {}
-    batches = range(0, len(jobs), batch_size)
-    for start in tqdm(batches, desc=description, unit="batch", disable=not jobs):
-        group = jobs[start:start + batch_size]
-        worlds, rngs = [], []
-        for key, _, repeat, leaf in group:
-            world = leaf.make_world()
-            if repeat == 0:
-                _validate_rebuilt_leaf(leaf, world, key[2], history)
-            worlds.append(world)
-            # Separate streams for each seat, shared across the two branches.
-            rngs.append(tuple(np.random.default_rng(stream) for stream in _rollout_rng_seeds(seed, key, repeat)))
-        active = list(range(len(group)))
-        horizons = [max_actions if match_max_moves is None else min(
-            max_actions, match_max_moves - key[3] - getattr(leaf, "actions_taken", 0),
-        ) for key, _, _, leaf in group]
-        for step in range(max_actions):
-            active = [row for row in active if step < horizons[row]]
-            if not active:
-                break
-            rows_by_agent = ([], [])
-            for row in active:
-                key, _, _, _ = group[row]
-                actor = int(worlds[row].current_player())
-                rows_by_agent[int(actor != key[2])].append(row)
-            next_active = []
-            for model, rows in zip(models, rows_by_agent, strict=True):
-                if not rows:
+    pending = iter(jobs)
+    active: list[_Continuation] = []
+    exhausted = False
+    with tqdm(total=len(jobs), desc=description, unit="rollout", disable=not jobs) as progress:
+        while active or not exhausted:
+            finished = 0
+            if not exhausted and (not active or (refill and len(active) < batch_size)):
+                free = batch_size - len(active)
+                group = list(islice(pending, free))
+                exhausted = len(group) < free
+                for key, branch, repeat, leaf in group:
+                    world = leaf.make_world()
+                    if repeat == 0:
+                        _validate_rebuilt_leaf(leaf, world, key[2], history)
+                    remaining = max_actions
+                    if match_max_moves is not None:
+                        remaining = min(remaining, match_max_moves - key[3] - getattr(leaf, "actions_taken", 0))
+                    if remaining <= 0:
+                        finished += 1
+                        continue
+                    # The paired streams follow the game even when its slot changes.
+                    rngs = tuple(np.random.default_rng(stream) for stream in _rollout_rng_seeds(seed, key, repeat))
+                    active.append(_Continuation(key, branch, repeat, leaf, world, rngs, remaining))
+            by_agent = ([], [])
+            for rollout in active:
+                actor = int(rollout.world.current_player())
+                by_agent[int(actor != rollout.key[2])].append(rollout)
+            active = []
+            for model, group in zip(models, by_agent, strict=True):
+                if not group:
                     continue
-                packets = [worlds[row].model_request_numpy() for row in rows]
-                journals = [belief_world_events(worlds[row], group[row][3].source_events, group[row][0][2], history)
-                            for row in rows]
+                packets = [rollout.world.model_request_numpy() for rollout in group]
+                journals = [belief_world_events(rollout.world, rollout.leaf.source_events, rollout.key[2], history)
+                            for rollout in group]
                 tensors = packets_to_tensors(packets, device, journals)
                 features, masks = zip(*(event_action_history(events, history) for events in journals), strict=True)
                 output = model(
@@ -101,22 +127,27 @@ def _rollout_values(models, jobs, *, seed, history, temperature, max_actions, ba
                 )
                 logits = output.policy_logits.float().masked_fill(~tensors.action_mask, -torch.inf)
                 probabilities = torch.softmax(logits, dim=-1).cpu().numpy()
-                for row, packet, weights in zip(rows, packets, probabilities, strict=True):
-                    key, branch, repeat, _ = group[row]
-                    actor = int(worlds[row].current_player())
+                for rollout, packet, weights in zip(group, packets, probabilities, strict=True):
+                    actor = int(rollout.world.current_player())
                     ids = np.asarray(packet["actions"]["action_id"])
                     legal_weights = weights[:len(ids)]
                     if not len(ids) or not np.isfinite(legal_weights).all():
                         raise RuntimeError("detached turn-plan rollout produced no finite legal policy")
-                    action = int(ids[sample_action_weights(legal_weights, temperature, rngs[row][actor])])
-                    ok, done, _, winner, _ = worlds[row].step_fast(action)
+                    action = int(ids[sample_action_weights(legal_weights, temperature, rollout.rngs[actor])])
+                    ok, done, _, winner, _ = rollout.world.step_fast(action)
                     if not ok:
                         raise RuntimeError("detached turn-plan rollout rejected its legal action")
+                    rollout.remaining -= 1
                     if done:
-                        outcomes[key, branch, repeat] = 0.0 if winner < 0 else (1.0 if winner == key[2] else -1.0)
+                        outcomes[rollout.key, rollout.branch, rollout.repeat] = (
+                            0.0 if winner < 0 else (1.0 if winner == rollout.key[2] else -1.0)
+                        )
+                    if done or rollout.remaining == 0:
+                        finished += 1
                     else:
-                        next_active.append(row)
-            active = next_active
+                        active.append(rollout)
+            if finished:
+                progress.update(finished)
     return outcomes
 
 

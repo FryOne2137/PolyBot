@@ -2264,6 +2264,7 @@ def evaluate_matches_pool(
     action_callback: ActionCallback | None = None,
     decision_callback: DecisionCallback | None = None,
     belief_decision_callback: BeliefDecisionCallback | None = None,
+    belief_comparison_callback: BeliefDecisionCallback | None = None,
     training_position_callback: TrainingPositionCallback | None = None,
     model_b_search_top_actions: int | None = None,
     model_b_search_random_actions: int | None = None,
@@ -2313,6 +2314,10 @@ def evaluate_matches_pool(
     MCTS action differs from raw. It borrows the public packet and the actor's
     hypothetical maps from that search, including any successful recovery.
 
+    ``belief_comparison_callback`` publishes raw and challenger for every
+    complete verified three-turn comparison, including when raw is played.
+    It uses the same packet and timing as the decision callback.
+
     ``training_position_callback`` runs after move selection and may request
     the real map for supervised labels before the position is advanced.
     The label provider is valid only during the callback.
@@ -2321,8 +2326,7 @@ def evaluate_matches_pool(
     It uses the same accepted hypotheses and leaves the native visit counts alone.
 
     ``verified_turn_reply`` compares the raw and MCTS first moves at turn
-    starts through a complete third turn. Remaining decisions use raw, and
-    the belief callback observes only moves approved by the turn planner.
+    starts through a complete third turn. Remaining decisions use raw.
 
     ``turn_plan`` compares full turns without native tree expansion. Model A falls
     back to its public raw policy whenever a simulated plan cannot be followed.
@@ -2352,6 +2356,8 @@ def evaluate_matches_pool(
         not model_a_uses_mcts or model_b_uses_mcts or replace_failed_pairs or turn_reply is not None
     ):
         raise ValueError("belief decision collection requires native MCTS model A, raw model B and fixed pairs")
+    if belief_comparison_callback is not None and verified_turn_reply is None:
+        raise ValueError("belief comparison collection requires verified three-turn evaluation")
     if turn_reply is not None and (not model_a_uses_mcts or model_b_uses_mcts or replace_failed_pairs):
         raise ValueError("turn-reply evaluation requires MCTS model A, raw model B and fixed pairs")
     if verified_turn_reply is not None:
@@ -2695,24 +2701,29 @@ def evaluate_matches_pool(
                 actions[active_rows] = np.asarray(root["action_id"], dtype=np.int32)[
                     active_rows, action_rows[active_rows]
                 ]
-                if belief_decision_callback is not None and accepted_worlds:
+                if accepted_worlds and (belief_decision_callback is not None or belief_comparison_callback is not None):
+                    publications = []
+                    if belief_decision_callback is not None:
+                        publications.append((belief_decision_callback, action_rows, label_mask))
+                    if belief_comparison_callback is not None:
+                        comparisons = verified_reply.comparison_columns
+                        publications.append((belief_comparison_callback, comparisons, mcts_mask & (comparisons >= 0)))
                     visits = np.asarray(root["visit_count"])
-                    for row in np.flatnonzero(label_mask):
-                        if visits[row, action_rows[row]] <= 0:
-                            continue
-                        legal = np.flatnonzero(request["action_mask"][row])
-                        raw_column = legal[raw_policy[row, legal].argmax()]
-                        raw_action = int(request["action_id"][row, raw_column])
-                        search_action = int(actions[row])
-                        if raw_action != search_action:
-                            context = {
-                                "map_seed": int(seeds[row]), "game_index": int(indices[row]),
-                                "seat": int(request["to_play"][row]), "move": int(moves[row]),
-                            }
-                            belief_decision_callback(
-                                context, request, int(row), raw_action, search_action,
-                                accepted_worlds[-1][row],
-                            )
+                    for callback, columns, mask in publications:
+                        for row in np.flatnonzero(mask):
+                            column = columns[row]
+                            if visits[row, column] <= 0:
+                                continue
+                            legal = np.flatnonzero(request["action_mask"][row])
+                            raw_column = legal[raw_policy[row, legal].argmax()]
+                            raw_action = int(request["action_id"][row, raw_column])
+                            search_action = int(root["action_id"][row, column])
+                            if raw_action != search_action:
+                                context = {
+                                    "map_seed": int(seeds[row]), "game_index": int(indices[row]),
+                                    "seat": int(request["to_play"][row]), "move": int(moves[row]),
+                                }
+                                callback(context, request, int(row), raw_action, search_action, accepted_worlds[-1][row])
                 if action_callback is not None:
                     action_callback(indices, request, actions)
                 if decision_callback is not None:

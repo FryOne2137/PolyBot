@@ -149,7 +149,7 @@ def test_native_actor_search_and_raw_step_have_disjoint_lifecycles():
         pool.step_public_into_checked(np.zeros(2, dtype=np.int32), state_ids, request)
 
 
-def test_verified_three_turn_collects_only_planner_approved_turn_starts(monkeypatch):
+def test_verified_three_turn_publishes_alternative_even_when_raw_is_played(monkeypatch):
     from PolyEnv import SelfPlayPool
 
     from polybot.evaluation.verified_turn_reply import VerifiedTurnReply, VerifiedTurnReplyConfig
@@ -162,7 +162,7 @@ def test_verified_three_turn_collects_only_planner_approved_turn_starts(monkeypa
         action_encoder_dim=16, action_encoder_heads=4, action_latent_count=4,
     )).eval()
     native_search = routed._evaluation_search_with_recovery
-    masks, decisions, played = [], [], []
+    masks, decisions, comparisons, played = [], [], [], []
 
     def raw_end_turn(_search, request, rows):
         legal = request["action_mask"].astype(bool)
@@ -182,6 +182,8 @@ def test_verified_three_turn_collects_only_planner_approved_turn_starts(monkeypa
 
     def approve_one_seat(self, request, root, active, selected, particles, raw_policy):
         mask = self.search_mask(request, active)
+        self.comparison_columns.fill(-1)
+        self.comparison_columns[mask] = selected[mask]
         approved = mask & (request["to_play"] == 0)
         declined = np.flatnonzero(mask & ~approved)
         selected[declined] = raw_policy[declined].argmax(axis=1)
@@ -199,9 +201,15 @@ def test_verified_three_turn_collects_only_planner_approved_turn_starts(monkeypa
         belief_decision_callback=lambda context, _request, row, raw, selected, _particles: decisions.append(
             (context["game_index"], context["move"], raw, selected),
         ),
+        belief_comparison_callback=lambda context, _request, row, raw, alternate, _particles: comparisons.append(
+            (context["game_index"], context["move"], raw, alternate),
+        ),
         action_callback=lambda _indices, _request, actions: played.append(actions.tolist()),
     )
     assert summary["valid"] and summary["completed_games"] == 2
     assert masks[:2] == [[True, False], [False, True]]
     assert decisions == [(0, 0, 0, played[0][0])]
+    first, declined = comparisons
+    assert first == decisions[0]
+    assert declined[:3] == (1, 1, 0) and declined[3] != 0
     assert played[0][0] != 0 and played[1] == [0, 0]

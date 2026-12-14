@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import numpy as np
 import pytest
 import torch
@@ -44,8 +46,11 @@ def _example(*, terminal, hidden):
     )
 
 
-def test_joint_mcts_fit_updates_all_three_heads_in_one_step_and_restores_model():
+@pytest.mark.parametrize("comparison_index", [None, 0])
+def test_joint_mcts_fit_updates_all_three_heads_in_one_step_and_restores_model(comparison_index):
     model, target = _model_and_target()
+    if comparison_index is not None:
+        target = replace(target, comparison_index=comparison_index, preference=0.1, preference_weight=0.8)
     model.train()
     model.map_transformer.eval()
     model.shared_action_policy.requires_grad_(False)
@@ -60,6 +65,7 @@ def test_joint_mcts_fit_updates_all_three_heads_in_one_step_and_restores_model()
     assert proposal is not None
     assert report["updates"] == report["policy_updates"] == report["value_updates"] == report["belief_updates"] == 1
     assert report["terminal_value_examples"] == report["hidden_belief_examples"] == 1
+    assert report["paired_policy_examples"] == report["raw_preferred_policy_examples"] == int(comparison_index is not None)
     for role, prefix in (("policy", "shared_action_policy."), ("value", "value_head."), ("belief", "belief_")):
         assert np.isfinite(report[f"mean_{role}_loss"])
         assert any(not torch.equal(initial[name], output) for name, output in proposal.items()

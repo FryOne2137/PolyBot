@@ -83,10 +83,14 @@ def fit_joint_mcts_heads(
         raise ValueError("joint MCTS fitting requires positive head losses, learning rate and batch budgets")
     value_rows = [i for i, example in enumerate(auxiliary_examples) if example.value_loss_weight > 0]
     belief_rows = [i for i, example in enumerate(auxiliary_examples) if np.any(example.hidden_mask)]
+    paired = [example for example in policy_examples if example.comparison_index is not None]
     report = {
         "updates": 0, "policy_updates": 0, "value_updates": 0, "belief_updates": 0,
         "terminal_value_examples": len(value_rows), "hidden_belief_examples": len(belief_rows),
         "verified_policy_examples": len(policy_examples),
+        "paired_policy_examples": len(paired),
+        "raw_preferred_policy_examples": sum(example.preference < 0.5 for example in paired),
+        "alternative_preferred_policy_examples": sum(example.preference > 0.5 for example in paired),
     }
     if not policy_examples or not value_rows or not belief_rows:
         return None, {**report, "reason": "insufficient_joint_training_labels"}

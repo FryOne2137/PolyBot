@@ -39,6 +39,8 @@ class MCTSPolicyCurriculum:
     policy_learning_rate: float = 0.0001
     policy_anchor_weight: float = 0.75
     minimum_gain: float = 0.02
+    replay_only: bool = False
+    arena_max_moves: int | None = None
 
     def __post_init__(self):
         if self.collection_maps < 2 or not 2 <= self.minimum_arena_maps <= self.arena_maps:
@@ -48,6 +50,8 @@ class MCTSPolicyCurriculum:
             raise ValueError("native MCTS policy and rollout budgets must be positive")
         if self.rollout_batch_size is not None and self.rollout_batch_size < 1:
             raise ValueError("terminal rollout batch size must be positive")
+        if self.arena_max_moves is not None and self.arena_max_moves < 1:
+            raise ValueError("arena move limit must be positive")
         if not 2 <= self.minimum_paired_repeats <= self.hypotheses * self.rollout_repeats:
             raise ValueError("paired continuation budget cannot meet the label threshold")
         if not np.isfinite(self.rollout_temperature) or self.rollout_temperature <= 0:
@@ -64,16 +68,17 @@ def _reserve_maps(path, seed, evaluation_seed, settings):
         database.execute("BEGIN IMMEDIATE")
         reserved = {seed for (seed,) in database.execute("SELECT seed FROM maps")}
         schedules = {}
-        for split, preferred, count in (
-            ("mcts_policy_train", seed, settings.collection_maps),
-            ("mcts_policy_arena", evaluation_seed, settings.arena_maps),
-        ):
+        requests = []
+        if not settings.replay_only:
+            requests.append(("mcts_policy_train", seed, settings.collection_maps))
+        requests.append(("mcts_policy_arena", evaluation_seed, settings.arena_maps))
+        for split, preferred, count in requests:
             start = _fresh_map_seed(preferred, 2 * count, reserved)
             maps = tuple(range(start, start + count))
             database.executemany("INSERT INTO maps VALUES (?, ?)", ((value, split) for value in maps))
             schedules[split] = maps
             reserved.update(maps)
-    return schedules["mcts_policy_train"], schedules["mcts_policy_arena"]
+    return schedules.get("mcts_policy_train", ()), schedules["mcts_policy_arena"]
 
 
 def _policy_replay(path, identity, examples, map_seeds, training_maps, capacity=2048):
@@ -177,7 +182,7 @@ def _policy_arena(arms, maps, settings):
 
 def run_mcts_policy_round(
     candidate, opponent, training, mcts, settings, *, evaluation_seed,
-    seed_ledger, run_directory, replay_directory, replay_identity, pool_options, checkpoint_path,
+    seed_ledger, run_directory, replay_directory, replay_identity, pool_options, checkpoint_path, proposal=None,
 ):
     """Keep profitable search targets and evaluate the fitted policy on fresh maps."""
     if candidate is opponent or len(training.player_tribes) != 2:
@@ -194,52 +199,68 @@ def run_mcts_policy_round(
     replay_directory.mkdir(parents=True, exist_ok=True)
     if seed_ledger.parent != replay_directory:
         raise ValueError("policy replay and map ledger must share a directory")
+    if proposal is not None and not settings.replay_only:
+        raise ValueError("a saved policy proposal requires replay-only mode")
+    if settings.replay_only and not seed_ledger.is_file():
+        raise FileNotFoundError(f"replay-only mode requires the existing map ledger at {seed_ledger}")
+    if proposal is not None:
+        _check_proposal(candidate, proposal, joint)
     identity_data = {**replay_identity, "candidate": model_fingerprint(candidate)}
     if verified_turn_reply is not None:
         identity_data["verified_turn_reply"] = asdict(verified_turn_reply)
     identity = _fingerprint(identity_data)
     collection_maps, arena_maps = _reserve_maps(seed_ledger, training.seed, evaluation_seed, settings)
-    auxiliary = []
-    examples, collection = collect_mcts_policy_pairs(
-        candidate, opponent, replace(training, seed=collection_maps[0]), mcts, collection_maps,
-        settings=settings, pool_options=pool_options,
-        **({"auxiliary_out": auxiliary} if joint else {}),
-    )
-    valid = collection["valid"]
-    replay, maps = _policy_replay(
-        seed_ledger, identity, examples if valid else [],
-        collection["target_map_seeds"] if valid else [], collection_maps,
-    )
     report = {
         "run_directory": str(run_directory), "policy_accepted": False, "policy_checkpoint": None,
-        "collection_maps": list(collection_maps), "arena_maps": list(arena_maps), "collection": collection,
-        "replay_targets": len(replay), "replay_maps": sorted(maps), "replay_database": str(seed_ledger),
+        "collection_maps": list(collection_maps), "arena_maps": list(arena_maps),
+        "replay_database": str(seed_ledger),
         "mode": "three_turn" if verified_turn_reply is not None else "native_mcts",
         "training_heads": ["policy", "value", "belief"] if joint else ["policy"],
+        "arena_max_moves": settings.arena_max_moves or training.max_moves,
     }
     if joint:
         report["verified_turn_reply"] = asdict(verified_turn_reply)
-        report["replay_preferences"] = sum(row.comparison_index is not None for row in replay)
-        auxiliary = joint_aux_replay(seed_ledger, identity, auxiliary if valid else [], collection_maps)
-        report["auxiliary_replay_targets"] = len(auxiliary)
-        report["auxiliary_terminal_value_targets"] = sum(row.value_loss_weight > 0 for row in auxiliary)
-        report["auxiliary_hidden_belief_targets"] = sum(bool(row.hidden_mask.any()) for row in auxiliary)
-    print(f"native policy collection | new={len(examples)} | replay={len(replay)} | maps={len(maps)}", flush=True)
-    if len(replay) < settings.minimum_positive_positions or len(maps) < 2:
-        report["reason"] = "insufficient_verified_moves" if valid else "collection_invalid"
-        return report
-    fit_options = dict(
-        updates=settings.policy_updates, batch_size=training.batch_size,
-        learning_rate=settings.policy_learning_rate, seed=collection_maps[0], anchor_weight=settings.policy_anchor_weight,
-    )
-    if joint:
-        head, fit = fit_joint_mcts_heads(candidate, replay, auxiliary, training, **fit_options)
+
+    if proposal is None:
+        auxiliary = []
+        examples, collection = [], {"valid": True, "targets": 0, "target_map_seeds": [], "arena_chunks": []}
+        if collection_maps:
+            examples, collection = collect_mcts_policy_pairs(
+                candidate, opponent, replace(training, seed=collection_maps[0]), mcts, collection_maps,
+                settings=settings, pool_options=pool_options,
+                **({"auxiliary_out": auxiliary} if joint else {}),
+            )
+        valid = collection["valid"]
+        replay, maps = _policy_replay(
+            seed_ledger, identity, examples if valid else [],
+            collection["target_map_seeds"] if valid else [], collection_maps,
+        )
+        report.update(collection=collection, replay_targets=len(replay), replay_maps=sorted(maps))
+        if joint:
+            report["replay_preferences"] = sum(row.comparison_index is not None for row in replay)
+            auxiliary = joint_aux_replay(seed_ledger, identity, auxiliary if valid else [], collection_maps)
+            report["auxiliary_replay_targets"] = len(auxiliary)
+            report["auxiliary_terminal_value_targets"] = sum(row.value_loss_weight > 0 for row in auxiliary)
+            report["auxiliary_hidden_belief_targets"] = sum(bool(row.hidden_mask.any()) for row in auxiliary)
+        print(f"native policy collection | new={len(examples)} | replay={len(replay)} | maps={len(maps)}", flush=True)
+        if len(replay) < settings.minimum_positive_positions or len(maps) < 2:
+            report["reason"] = "insufficient_verified_moves" if valid else "collection_invalid"
+            return report
+        fit_options = dict(
+            updates=settings.policy_updates, batch_size=training.batch_size,
+            learning_rate=settings.policy_learning_rate, seed=collection_maps[0] if collection_maps else training.seed,
+            anchor_weight=settings.policy_anchor_weight,
+        )
+        if joint:
+            head, fit = fit_joint_mcts_heads(candidate, replay, auxiliary, training, **fit_options)
+        else:
+            head, fit = fit_turn_plan_policy(candidate, replay, **fit_options)
+        report["policy_fit"] = fit
+        if head is None:
+            report["reason"] = fit["reason"]
+            return report
     else:
-        head, fit = fit_turn_plan_policy(candidate, replay, **fit_options)
-    report["policy_fit"] = fit
-    if head is None:
-        report["reason"] = fit["reason"]
-        return report
+        head = joint_mcts_head_state(proposal) if joint else proposal.shared_action_policy.state_dict()
 
     if joint:
         original = joint_mcts_head_state(candidate)
@@ -251,16 +272,24 @@ def run_mcts_policy_round(
         apply_head = candidate.shared_action_policy.load_state_dict
     raw_options = dict(pool_options)
     raw_options.pop("verified_turn_reply", None)
+    arena_training = replace(training, seed=arena_maps[0], max_moves=report["arena_max_moves"])
 
     def play(label, search):
         return run_paired_pool_arm(
-            candidate, opponent, replace(training, seed=arena_maps[0]), mcts, arena_maps,
+            candidate, opponent, arena_training, mcts, arena_maps,
             **(pool_options if search else raw_options), model_a_uses_mcts=search, model_a_label=label,
         )
 
-    arms = {"old_raw": play("incumbent raw", False), "old_mcts": play("incumbent MCTS", True)}
     keep = False
     try:
+        if settings.replay_only and proposal is None:
+            proposal_path = run_directory / "proposal.pt"
+            apply_head(head)
+            save_model(proposal_path, candidate, candidate.config)
+            report["proposal_checkpoint"] = str(proposal_path)
+            print(f"MCTS proposal saved | {proposal_path}", flush=True)
+            apply_head(original)
+        arms = {"old_raw": play("incumbent raw", False), "old_mcts": play("incumbent MCTS", True)}
         apply_head(head)
         arms["new_raw"] = play("fitted raw", False)
         arms["new_mcts"] = play("fitted MCTS", True)
@@ -276,3 +305,17 @@ def run_mcts_policy_round(
         if not keep:
             apply_head(original)
     return report
+
+
+def _check_proposal(candidate, proposal, joint):
+    """Recheck only proposals whose weights outside the fitted heads match."""
+    original, proposed = candidate.state_dict(), proposal.state_dict()
+    trained = (
+        joint_mcts_head_state(candidate).keys() if joint else
+        {f"shared_action_policy.{name}" for name in candidate.shared_action_policy.state_dict()}
+    )
+    if candidate.config != proposal.config or original.keys() != proposed.keys() or any(
+        not torch.equal(original[name], proposed[name].to(original[name].device))
+        for name in original.keys() - trained
+    ):
+        raise ValueError("proposal does not match the incumbent outside the trained heads")

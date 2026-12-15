@@ -130,3 +130,77 @@ def test_native_policy_saves_only_after_held_out_admission(monkeypatch, tmp_path
     if not candidate_wins:
         for name, weight in candidate.state_dict().items():
             assert torch.equal(weight, original[name])
+
+
+def test_replay_only_keeps_proposal_for_a_fresh_arena(monkeypatch, tmp_path):
+    candidate = torch.nn.Module()
+    candidate.encoder = torch.nn.Linear(4, 4)
+    candidate.shared_action_policy = torch.nn.Linear(4, 1)
+    candidate.config = None
+    proposal = deepcopy(candidate)
+    with torch.no_grad():
+        proposal.shared_action_policy.weight.fill_(5)
+    training = TrainingConfig(seed=101, max_moves=1600)
+    settings = curriculum.MCTSPolicyCurriculum(
+        collection_maps=2, arena_maps=2, minimum_arena_maps=2, minimum_positive_positions=2,
+    )
+    ledger = tmp_path / "maps.sqlite"
+    train_maps, previous_arena = curriculum._reserve_maps(ledger, 101, 101, settings)
+    identity = curriculum._fingerprint({"candidate": curriculum.model_fingerprint(candidate)})
+    target = TurnPlanPolicyTarget(torch.ones(2, 4), torch.tensor([0.3, 0.7]), 1)
+    curriculum._policy_replay(ledger, identity, [target, target], train_maps, train_maps)
+    proposal_path = tmp_path / "proposal.pt"
+    checkpoint_path = tmp_path / "accepted.pt"
+    fitted = []
+    seen = []
+
+    def collect(*args, **kwargs):
+        pytest.fail("replay-only mode collected new pairs")
+
+    def fit(model, replay, **options):
+        fitted.append(len(replay))
+        return proposal.shared_action_policy.state_dict(), {"updates": 1}
+
+    def save(path, model, config):
+        assert path == proposal_path
+        torch.testing.assert_close(model.shared_action_policy.weight, proposal.shared_action_policy.weight)
+        path.touch()
+
+    def play(*args, model_a_uses_mcts, model_a_label, **kwargs):
+        assert args[2].max_moves == 2400
+        assert proposal_path.is_file()
+        has_proposal = torch.equal(candidate.shared_action_policy.weight, proposal.shared_action_policy.weight)
+        assert has_proposal == model_a_label.startswith("fitted")
+        maps = args[4]
+        assert set(maps).isdisjoint(train_maps + previous_arena)
+        seen.append(maps)
+        return _play_scores(maps, (0.0, 1.0))
+
+    monkeypatch.setattr(curriculum, "collect_mcts_policy_pairs", collect)
+    monkeypatch.setattr(curriculum, "fit_turn_plan_policy", fit)
+    monkeypatch.setattr(curriculum, "run_paired_pool_arm", play)
+    monkeypatch.setattr(curriculum, "save_model", save)
+    options = dict(
+        evaluation_seed=101, seed_ledger=ledger, run_directory=tmp_path, replay_directory=tmp_path,
+        replay_identity={}, pool_options={}, checkpoint_path=checkpoint_path,
+    )
+    replay_only = replace(settings, replay_only=True, arena_max_moves=2400)
+    original = deepcopy(candidate.state_dict())
+    report = curriculum.run_mcts_policy_round(
+        candidate, torch.nn.Module(), training, MCTSConfig(), replay_only, **options,
+    )
+    assert fitted == [2]
+    assert report["replay_targets"] == 2 and report["collection_maps"] == []
+    assert report["proposal_checkpoint"] == str(proposal_path)
+    assert not report["policy_accepted"] and not checkpoint_path.exists()
+    assert len(seen) == 4 and len(set(seen)) == 1
+    for name, weight in candidate.state_dict().items():
+        torch.testing.assert_close(weight, original[name])
+
+    retest = curriculum.run_mcts_policy_round(
+        candidate, torch.nn.Module(), training, MCTSConfig(), replay_only, proposal=proposal, **options,
+    )
+    assert fitted == [2]
+    assert len(seen) == 8 and len(set(seen[4:])) == 1
+    assert set(report["arena_maps"]).isdisjoint(retest["arena_maps"])
+    assert retest["reason"] == report["reason"]

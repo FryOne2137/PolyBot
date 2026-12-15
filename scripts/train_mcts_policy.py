@@ -41,9 +41,12 @@ def _arguments(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argpars
     parser.add_argument("--replay-dir", type=Path, required=True, help="Keep this directory when resuming an incumbent")
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--evaluation-seed", type=int, required=True)
+    parser.add_argument("--replay-only", action="store_true", help="Fit from saved replay, then run the held-out arena")
+    parser.add_argument("--proposal-in", type=Path, help="Run the held-out arena for a saved proposal without fitting it")
     parser.add_argument("--collection-maps", type=int, default=defaults.collection_maps)
     parser.add_argument("--arena-maps", type=int, default=defaults.arena_maps)
     parser.add_argument("--minimum-arena-maps", type=int, default=defaults.minimum_arena_maps)
+    parser.add_argument("--arena-max-moves", type=int, help="Override the move limit for held-out games only")
     parser.add_argument("--positions-per-game", type=int, default=defaults.positions_per_game)
     parser.add_argument("--hypotheses", type=int, default=defaults.hypotheses, help="Belief worlds per verified decision")
     parser.add_argument("--rollout-repeats", type=int, default=defaults.rollout_repeats)
@@ -88,6 +91,12 @@ def _arguments(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argpars
     )
     three_turn.add_argument("--three-turn-min-gain", type=float, default=0.05)
     args = parser.parse_args(argv)
+    if args.proposal_in is not None:
+        args.replay_only = True
+        if args.proposal_in.resolve() in (args.model_in.resolve(), args.opponent.resolve()):
+            parser.error("--proposal-in must identify a separate checkpoint from --model-in and --opponent")
+    if args.arena_max_moves is not None and args.arena_max_moves < 1:
+        parser.error("--arena-max-moves must be positive")
     if args.simulations is None:
         args.simulations = 64 if args.three_turn else 32
     if args.particles is None:
@@ -152,6 +161,7 @@ def main(argv: list[str] | None = None) -> None:
             minimum_positive_positions=args.minimum_positive_positions, policy_updates=args.policy_updates,
             policy_learning_rate=args.policy_learning_rate, policy_anchor_weight=args.policy_anchor_weight,
             minimum_gain=args.minimum_gain,
+            replay_only=args.replay_only, arena_max_moves=args.arena_max_moves,
         )
         mcts = MCTSConfig(
             simulations=args.simulations, particles=args.particles, temperature=0.0, root_dirichlet_epsilon=0.0,
@@ -173,6 +183,10 @@ def main(argv: list[str] | None = None) -> None:
     opponent, _ = load_model(args.opponent, device)
     candidate.eval()
     opponent.eval().requires_grad_(False)
+    proposal_options = {}
+    if args.proposal_in is not None:
+        proposal, _ = load_model(args.proposal_in, device)
+        proposal_options["proposal"] = proposal.eval().requires_grad_(False)
     pool_options = {
         "max_envs": args.num_envs,
         "num_threads": args.num_threads,
@@ -210,6 +224,7 @@ def main(argv: list[str] | None = None) -> None:
                      replay_identity=replay_identity, resolved_device=str(device))
     results = []
     incumbent = str(args.model_in)
+    proposal_checkpoint = None
     for index in range(1, args.rounds + 1):
         child = run.child(f"round_{index:03d}")
         collection_seed = (training.seed - 1 + (index - 1) * 10_000_019) % (2**31 - 1) + 1
@@ -219,12 +234,21 @@ def main(argv: list[str] | None = None) -> None:
             candidate, opponent, replace(training, seed=collection_seed), mcts, settings,
             evaluation_seed=evaluation_seed, seed_ledger=seed_ledger, run_directory=child.directory,
             replay_directory=replay_directory, replay_identity=replay_identity, pool_options=pool_options,
-            checkpoint_path=destination,
+            checkpoint_path=destination, **proposal_options,
         )
         incumbent = report.get("policy_checkpoint") or incumbent
+        round_proposal = report.get("proposal_checkpoint") or args.proposal_in
+        if round_proposal is not None:
+            proposal_checkpoint = str(round_proposal)
+            report["proposal_checkpoint"] = proposal_checkpoint
+        if settings.replay_only:
+            source = "checkpoint" if args.proposal_in is not None else "replay"
+            print(f"MCTS proposal | source={source} | replay={report.get('replay_targets', 0)} | "
+                  f"checkpoint={round_proposal}", flush=True)
         child.finish(report, plots=False)
         if verified_turn_reply is not None:
-            _log_three_turn_collection(report["collection"])
+            if not settings.replay_only:
+                _log_three_turn_collection(report["collection"])
             fit = report.get("policy_fit", {})
             print(f"MCTS joint fit | policy={fit.get('policy_updates', 0)} | "
                   f"value={fit.get('value_updates', 0)} | belief={fit.get('belief_updates', 0)} | "
@@ -237,6 +261,7 @@ def main(argv: list[str] | None = None) -> None:
             "policy_accepted": report["policy_accepted"],
             "reason": report["reason"],
             "incumbent": str(incumbent),
+            "proposal_checkpoint": str(round_proposal) if round_proposal is not None else None,
             "summary": str(child.directory / "summary.json"),
         }
         results.append(summary)
@@ -244,6 +269,8 @@ def main(argv: list[str] | None = None) -> None:
         print(f"MCTS policy round {index}/{args.rounds} | accepted={int(summary['policy_accepted'])} | "
               f"reason={summary['reason']}", flush=True)
     result = {"rounds": results, "incumbent": str(incumbent), "run_dir": str(run.directory)}
+    if proposal_checkpoint is not None:
+        result["proposal_checkpoint"] = proposal_checkpoint
     if verified_turn_reply is not None:
         result["verified_turn_reply"] = asdict(verified_turn_reply)
     run.finish(result, plots=False)

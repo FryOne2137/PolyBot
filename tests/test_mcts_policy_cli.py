@@ -81,3 +81,66 @@ def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(tmp_pat
     if three_turn:
         assert "MCTS three-turn | attempted=4 | completed=3 | selected=2 | verified=1" in output
         assert report["verified_turn_reply"]["max_next_turn_actions"] == 40
+
+
+@pytest.mark.parametrize("evaluate_saved", [False, True])
+def test_native_policy_cli_reports_proposal_and_keeps_replay_move_limit(tmp_path, monkeypatch, capsys, evaluate_saved):
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    import train_mcts_policy as script
+
+    models = {name: torch.nn.Linear(2, 1) for name in ("incumbent.pt", "opponent.pt", "saved.pt")}
+    saved_proposal = tmp_path / "saved.pt"
+    monkeypatch.setattr(script, "load_model", lambda path, device: (models[path.name], None))
+    monkeypatch.setattr(script.torch, "set_num_threads", lambda *_: None)
+    monkeypatch.setattr(script, "value_replay_identity", lambda model, config, **kwargs: {"max_moves": config.max_moves})
+
+    def run_round(model, frozen, training, mcts, settings, *, run_directory, replay_identity, **kwargs):
+        assert model is models["incumbent.pt"] and frozen is models["opponent.pt"]
+        assert settings.replay_only and settings.arena_max_moves == 2200
+        assert training.max_moves == replay_identity["max_moves"] == 1600
+        assert "replay_only" not in replay_identity and "arena_max_moves" not in replay_identity
+        if evaluate_saved:
+            proposal = kwargs["proposal"]
+            assert proposal is models["saved.pt"] and not proposal.training
+            assert all(not parameter.requires_grad for parameter in proposal.parameters())
+        else:
+            assert "proposal" not in kwargs
+        return {
+            "policy_accepted": False,
+            "proposal_checkpoint": None if evaluate_saved else run_directory / "proposal.pt",
+            "reason": "gameplay_gain_not_confirmed",
+        }
+
+    monkeypatch.setattr(script, "run_mcts_policy_round", run_round)
+    script.main([
+        "--model-in", "incumbent.pt", "--opponent", "opponent.pt", "--device", "cpu",
+        "--checkpoint-dir", str(tmp_path / "models"), "--replay-dir", str(tmp_path / "replay"),
+        "--project", str(tmp_path), "--seed", "101", "--evaluation-seed", "201", "--three-turn",
+        "--arena-max-moves", "2200",
+        *(("--proposal-in", str(saved_proposal)) if evaluate_saved else ("--replay-only",)),
+    ])
+
+    run_directory = tmp_path / "mcts_policy" / "train"
+    proposal = saved_proposal if evaluate_saved else run_directory / "round_001" / "proposal.pt"
+    report = json.loads((run_directory / "summary.json").read_text(encoding="utf-8"))
+    assert report["proposal_checkpoint"] == report["rounds"][0]["proposal_checkpoint"] == str(proposal)
+    assert not report["rounds"][0]["policy_accepted"]
+    assert report["incumbent"] == "incumbent.pt"
+    assert f"checkpoint={proposal}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("existing", ["incumbent.pt", "opponent.pt"])
+def test_native_policy_cli_rejects_proposal_aliasing_an_input_checkpoint(tmp_path, monkeypatch, capsys, existing):
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    import train_mcts_policy as script
+
+    with pytest.raises(SystemExit) as error:
+        script._arguments([
+            "--model-in", str(tmp_path / "incumbent.pt"), "--opponent", str(tmp_path / "opponent.pt"),
+            "--checkpoint-dir", str(tmp_path / "models"), "--replay-dir", str(tmp_path / "replay"),
+            "--evaluation-seed", "201", "--proposal-in", str(tmp_path / "same" / ".." / existing),
+        ])
+    assert error.value.code == 2
+    assert "--proposal-in must identify a separate checkpoint" in capsys.readouterr().err

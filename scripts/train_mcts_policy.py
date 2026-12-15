@@ -116,13 +116,14 @@ def _arguments(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argpars
 
 
 def _log_arena(arena):
+    maps = f"maps={len(arena['terminal_maps'])}/{arena['planned_maps']} | required={arena['minimum_terminal_maps']}"
     if not arena["valid"]:
-        print(f"MCTS policy arena | invalid | reason={arena['invalid_reason']}", flush=True)
+        print(f"MCTS policy arena | {maps} | invalid | reason={arena['invalid_reason']}", flush=True)
         return
     scores = arena["terminal_scores"]
     scores_text = " | ".join(f"{name}={scores[name]:.4f}" for name in ("old_raw", "old_mcts", "new_raw", "new_mcts"))
     failed = ",".join(arena["failed_comparisons"]) or "none"
-    print(f"MCTS policy arena | maps={len(arena['terminal_maps'])} | {scores_text} | failed={failed}", flush=True)
+    print(f"MCTS policy arena | {maps} | {scores_text} | failed={failed}", flush=True)
 
 
 def _log_three_turn_collection(collection):

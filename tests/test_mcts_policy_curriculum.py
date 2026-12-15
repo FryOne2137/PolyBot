@@ -36,6 +36,41 @@ def test_native_policy_arena_requires_measured_search_gain_on_common_terminal_ma
     assert report["terminal_maps"] == list(maps[2:])
 
 
+def test_native_policy_arena_uses_only_common_terminal_maps_after_belief_recovery():
+    settings = curriculum.MCTSPolicyCurriculum(arena_maps=200, minimum_arena_maps=180)
+    maps = tuple(range(1, 201))
+    partial = {"valid": False, "partial_evaluation": True}
+    old_mcts = _play_scores(maps[10:], (0.0, 1.0))[1]
+    arms = {
+        "old_raw": _play_scores(maps, (0.0, 1.0)),
+        "old_mcts": (partial, old_mcts),
+        "new_raw": _play_scores(maps, (0.0, 1.0)),
+        "new_mcts": (partial, _play_scores(maps[:10] + maps[20:], (1.0, 1.0))[1]),
+    }
+
+    report = curriculum._policy_arena(arms, maps, settings)
+    assert report["valid"] and report["passed"]
+    assert report["terminal_maps"] == list(maps[20:])
+    assert report["planned_maps"] == 200 and report["minimum_terminal_maps"] == 180
+    assert report["terminal_maps_per_arm"] == {"old_raw": 200, "old_mcts": 190, "new_raw": 200, "new_mcts": 190}
+
+    arms["new_raw"] = _play_scores(maps, (1.0, 1.0))
+    report = curriculum._policy_arena(arms, maps, settings)
+    assert report["valid"] and not report["passed"]
+    assert report["failed_comparisons"] == ["new_mcts_vs_new_raw"]
+
+    arms["new_raw"] = _play_scores(maps, (0.0, 1.0), truncated=(maps[20],))
+    report = curriculum._policy_arena(arms, maps, settings)
+    assert not report["valid"] and not report["passed"]
+    assert report["terminal_maps"] == list(maps[21:])
+    assert report["invalid_reason"] == "insufficient common terminal maps"
+
+    arms["old_mcts"] = ({"valid": False, "invalid_reason": "evaluation aborted"}, old_mcts)
+    report = curriculum._policy_arena(arms, maps, settings)
+    assert not report["valid"] and not report["terminal_maps"]
+    assert report["invalid_reason"] == "old_mcts: evaluation aborted"
+
+
 def test_native_policy_replay_and_arena_never_reuse_the_same_map(tmp_path):
     settings = curriculum.MCTSPolicyCurriculum(collection_maps=2)
     ledger = tmp_path / "maps.sqlite"
@@ -93,6 +128,7 @@ def test_native_policy_saves_only_after_held_out_admission(monkeypatch, tmp_path
     def play(*args, model_a_uses_mcts, **kwargs):
         maps = args[4]
         assert collected.isdisjoint(maps)
+        assert kwargs["skip_failed_fixed_pairs"] == model_a_uses_mcts
         if model_a_uses_mcts and three_turn:
             assert kwargs["verified_turn_reply"] is pool_options["verified_turn_reply"]
         else:

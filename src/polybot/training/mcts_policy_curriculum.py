@@ -6,12 +6,13 @@ from contextlib import closing
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from io import BytesIO
+from math import ceil
 import sqlite3
 
 import numpy as np
 import torch
 
-from ..evaluation.mcts_benchmark import paired_search_gain, run_paired_pool_arm
+from ..evaluation.mcts_benchmark import _terminal_map_scores, run_paired_pool_arm
 from ..infrastructure.model_io import save_model
 from .flat_experiments import model_fingerprint
 from .mcts_joint_fit import fit_joint_mcts_heads, joint_mcts_head_state, load_joint_mcts_head_state
@@ -135,21 +136,24 @@ def _policy_replay(path, identity, examples, map_seeds, training_maps, capacity=
 
 def _policy_arena(arms, maps, settings):
     required = ("old_raw", "old_mcts", "new_raw", "new_mcts")
-    old_mcts, old_games = arms["old_mcts"]
-    new_mcts, new_games = arms["new_mcts"]
-    paired = paired_search_gain(
-        maps, old_mcts, new_mcts, old_games, new_games,
-        baseline_name="old_mcts", candidate_name="new_mcts",
-        required_arms=(arms["old_raw"], arms["new_raw"]),
+    summaries = {name: arms[name][0] for name in required}
+    map_scores = {name: _terminal_map_scores(*arms[name]) for name in required}
+    terminal_maps = [seed for seed in maps if all(seed in scores for scores in map_scores.values())]
+    minimum_terminal_maps = max(settings.minimum_arena_maps, ceil(0.90 * len(maps)))
+    invalid_reason = next(
+        (
+            f"{name}: {result.get('invalid_reason') or 'evaluation incomplete'}"
+            for name, result in summaries.items()
+            if not (result["valid"] or result.get("partial_evaluation"))
+        ),
+        None,
     )
-    terminal_maps = paired["terminal_map_seeds"]
-    valid = paired["valid"] and len(terminal_maps) >= max(settings.minimum_arena_maps, 0.90 * len(maps))
-    terminal_scores = {}
-    for name in required:
-        games = {(row["map_seed"], row["model_a_player"]): row["score_a"] for row in arms[name][1]}
-        terminal_scores[name] = np.asarray([
-            (games[seed, 0] + games[seed, 1]) / 2 for seed in terminal_maps
-        ])
+    if invalid_reason is None and len(terminal_maps) < minimum_terminal_maps:
+        invalid_reason = "insufficient common terminal maps"
+    valid = invalid_reason is None
+    terminal_scores = {
+        name: np.asarray([scores[seed] for seed in terminal_maps]) for name, scores in map_scores.items()
+    }
 
     def compare(candidate, baseline, margin):
         result = _paired_comparison(
@@ -168,14 +172,14 @@ def _policy_arena(arms, maps, settings):
     )
     return {
         "valid": valid, "passed": not failed, "terminal_maps": terminal_maps,
+        "planned_maps": len(maps), "minimum_terminal_maps": minimum_terminal_maps,
+        "terminal_maps_per_arm": {name: sum(seed in scores for seed in maps) for name, scores in map_scores.items()},
         "failed_comparisons": failed,
-        "invalid_reason": (
-            None if valid else paired.get("invalid_reason", "insufficient common terminal maps")
-        ),
+        "invalid_reason": invalid_reason,
         "terminal_scores": {name: float(values.mean()) if len(values) else None
                             for name, values in terminal_scores.items()},
         "comparisons": comparisons,
-        "arms": {name: arms[name][0] for name in required},
+        "arms": summaries,
         "games": {name: arms[name][1] for name in required},
     }
 
@@ -277,7 +281,10 @@ def run_mcts_policy_round(
     def play(label, search):
         return run_paired_pool_arm(
             candidate, opponent, arena_training, mcts, arena_maps,
-            **(pool_options if search else raw_options), model_a_uses_mcts=search, model_a_label=label,
+            **{
+                **(pool_options if search else raw_options), "model_a_uses_mcts": search, "model_a_label": label,
+                "skip_failed_fixed_pairs": search,
+            },
         )
 
     keep = False

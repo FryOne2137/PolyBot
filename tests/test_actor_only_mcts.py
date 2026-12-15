@@ -13,8 +13,11 @@ def _play_public(search, request, action):
     assert request["action_valid"][0]
 
 
-@pytest.mark.parametrize("skip_failed_fixed_pairs", [False, True])
-def test_native_fixed_map_evaluation_can_isolate_a_belief_failure(monkeypatch, skip_failed_fixed_pairs):
+@pytest.mark.parametrize(("skip_failed_fixed_pairs", "three_turn"), [(False, False), (True, False), (True, True)])
+def test_native_fixed_map_evaluation_can_isolate_a_belief_failure(
+    monkeypatch, capsys, skip_failed_fixed_pairs, three_turn,
+):
+    from polybot.evaluation.verified_turn_reply import VerifiedTurnReplyConfig
     from polybot.training import routed_self_play_pool as routed
 
     model = PolicyValueBeliefNet(ModelConfig(
@@ -23,14 +26,18 @@ def test_native_fixed_map_evaluation_can_isolate_a_belief_failure(monkeypatch, s
     )).eval()
     search_with_recovery = routed._evaluation_search_with_recovery
     searches = 0
+    failing_player = None
 
     def fail_one_pair(search, request, active, **kwargs):
-        nonlocal searches
+        nonlocal searches, failing_player
         searches += 1
         if searches == 2:
+            failing_player = int(request["to_play"][0])
             raise routed.BeliefRecoveryRequired(np.array([0]), "test fixed-map belief mismatch")
-        if searches > 2:
+        if searches == 3:
             np.testing.assert_array_equal(active, [False, False, True, True])
+        if searches > 3:
+            np.testing.assert_array_equal(active, [True, True])
         return search_with_recovery(search, request, active, **kwargs)
 
     def conservative_beliefs(search, request, rows, particle_count, *_args):
@@ -39,35 +46,46 @@ def test_native_fixed_map_evaluation_can_isolate_a_belief_failure(monkeypatch, s
     monkeypatch.setattr(routed, "_evaluation_search_with_recovery", fail_one_pair)
     monkeypatch.setattr(RoutedPoolSearch, "_actor_particles", conservative_beliefs)
     games, actions = [], []
+    mcts = MCTSConfig(simulations=64, particles=2) if three_turn else MCTSConfig(simulations=2, particles=1)
     summary = routed.evaluate_matches_pool(
-        model, model, TrainingConfig(device="cpu", max_moves=2),
-        MCTSConfig(simulations=2, particles=1), 4, num_threads=1, max_envs=4, belief_retries=0,
-        map_seeds=(1827452149, 1827452149, 1827452150, 1827452150),
+        model, model, TrainingConfig(device="cpu", max_moves=2), mcts,
+        6, num_threads=1, max_envs=4, belief_retries=0,
+        map_seeds=(1827452149, 1827452149, 1827452150, 1827452150, 1827452151, 1827452151),
         replace_failed_pairs=False, skip_failed_fixed_pairs=skip_failed_fixed_pairs,
-        model_b_uses_mcts=False, game_callback=games.append,
+        model_b_uses_mcts=False, game_callback=games.append, model_a_label="fitted MCTS",
+        verified_turn_reply=VerifiedTurnReplyConfig() if three_turn else None,
         action_callback=lambda _indices, _request, choices: actions.append(choices.copy()),
     )
+    log = capsys.readouterr().err
     assert not summary["valid"]
-    assert summary["planned_games"] == 4
+    assert summary["planned_games"] == 6
     assert summary["discarded_evaluation_pairs"] == 1
     assert summary["evaluation_replacement_events"] == []
     if skip_failed_fixed_pairs:
         assert summary["partial_evaluation"]
-        assert summary["completed_games"] == len(games) == 2
-        assert summary["evaluated_map_seeds"] == [1827452150] * 2
-        assert summary["evaluation_skipped_pair_events"][0]["game_indices"] == [0, 1]
-        assert summary["evaluation_skipped_pair_events"][0]["moves"] == [1, 1]
-        assert [(game["map_seed"], game["model_a_player"]) for game in games] == [
-            (1827452150, 0), (1827452150, 1),
+        assert summary["completed_games"] == len(games) == 4
+        assert summary["evaluated_map_seeds"] == [1827452150] * 2 + [1827452151] * 2
+        event, = summary["evaluation_skipped_pair_events"]
+        assert event["game_indices"] == [0, 1]
+        assert event["moves"] == [1, 1]
+        assert event["failed_positions"] == [
+            {"env_id": 0, "game_index": 0, "map_seed": 1827452149, "move": 1, "player": failing_player},
         ]
-        assert len(actions) == 2
+        assert f"arm=fitted MCTS | seed=1827452149 | move=1 | player={failing_player} | game=0" in log
+        assert log.count("pair_skipped | reason=test fixed-map belief mismatch") == 1
+        assert [(game["map_seed"], game["model_a_player"]) for game in games] == [
+            (1827452150, 0), (1827452150, 1), (1827452151, 0), (1827452151, 1),
+        ]
+        assert len(actions) == 4
         assert np.all(actions[0] >= 0)
         assert np.all(actions[1][:2] == -1)
         assert np.all(actions[1][2:] >= 0)
+        assert all(np.all(choices >= 0) for choices in actions[2:])
     else:
         assert summary["completed_games"] == 0
         assert not games
         assert len(actions) == 1
+        assert "pair_skipped" not in log
 
 
 def test_hidden_opponent_move_cannot_change_routed_leaf():

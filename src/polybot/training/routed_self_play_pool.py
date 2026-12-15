@@ -2303,9 +2303,9 @@ def evaluate_matches_pool(
     from being silently replaced with a map used by any training collection.
 
     ``skip_failed_fixed_pairs`` keeps evaluating the remaining fixed maps after
-    belief recovery fails. Both seats are excluded from the result. Skipping
-    any pair makes the result invalid for strict admission, while finished
-    pairs are still returned to the caller.
+    belief recovery fails. The failed positions are logged and both seats are
+    excluded from the result. Skipping any pair makes the result invalid for
+    strict admission, while finished pairs are still returned to the caller.
 
     ``action_callback`` observes the public positions and chosen action IDs
     before each step in fixed-pair evaluation, without extra inference.
@@ -2592,12 +2592,35 @@ def evaluate_matches_pool(
                         "diagnostics": list(error.diagnostics)[:16],
                     }
                     if skip_failed_fixed_pairs:
+                        failed_positions = [
+                            {
+                                "env_id": int(row), "game_index": int(indices[row]),
+                                "map_seed": int(seeds[row]), "move": int(moves[row]),
+                                "player": int(request["to_play"][row]),
+                            }
+                            for row in failed_rows
+                        ]
                         skipped_pair_events.append({
                             **failure_details, "game_indices": indices[pair_rows].tolist(),
+                            "failed_positions": failed_positions,
                         })
+                        for position in failed_positions:
+                            progress.write(
+                                f"evaluation belief recovery failed | arm={model_a_label} | "
+                                f"seed={position['map_seed']} | move={position['move']} | "
+                                f"player={position['player']} | game={position['game_index']} | "
+                                f"pair_skipped | reason={error}", file=progress.fp,
+                            )
+                        if not failed_positions:
+                            progress.write(
+                                f"evaluation belief recovery failed | arm={model_a_label} | "
+                                f"failed slot unavailable | skipped_seed={seeds[pair_starts[0]]} | reason={error}",
+                                file=progress.fp,
+                            )
                         skipped[pair_rows] = True
                         done[pair_rows] = True
                         totals["model_a_decisions"] -= float(candidate_decisions[pair_rows].sum())
+                        totals["model_a_particles"] -= float(candidate_particles[pair_rows].sum())
                         progress.update(int((~progress_counted[pair_rows]).sum()))
                         progress_counted[pair_rows] = True
                         continue

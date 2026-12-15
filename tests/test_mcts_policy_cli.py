@@ -50,6 +50,7 @@ def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(tmp_pat
         if accepted:
             report["policy_arena"] = {
                 "valid": True, "terminal_maps": [11, 12], "failed_comparisons": [],
+                "planned_maps": 2, "minimum_terminal_maps": 2,
                 "terminal_scores": {"old_raw": 0.25, "old_mcts": 0.5, "new_raw": 0.5, "new_mcts": 1.0},
             }
         return report
@@ -76,7 +77,7 @@ def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(tmp_pat
     assert report["rounds"][1]["policy_accepted"]
     assert report["incumbent"] == str(calls[1][2])
     output = capsys.readouterr().out
-    assert ("MCTS policy arena | maps=2 | old_raw=0.2500 | old_mcts=0.5000 | new_raw=0.5000 | "
+    assert ("MCTS policy arena | maps=2/2 | required=2 | old_raw=0.2500 | old_mcts=0.5000 | new_raw=0.5000 | "
             "new_mcts=1.0000 | failed=none") in output
     if three_turn:
         assert "MCTS three-turn | attempted=4 | completed=3 | selected=2 | verified=1" in output

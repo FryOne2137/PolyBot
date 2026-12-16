@@ -18,6 +18,16 @@ from .turn_plan_policy import TurnPlanPolicyTarget, anchored_policy_loss
 _HEAD_PREFIXES = ("shared_action_policy.", "value_head.", "belief_")
 
 
+def joint_mcts_head_variants(incumbent, fitted):
+    """Compare the joint fit and each fitted head against the same starting weights."""
+    yield "joint", fitted
+    for head, prefix in zip(("policy", "value", "belief"), _HEAD_PREFIXES, strict=True):
+        yield head, {
+            name: fitted[name] if name.startswith(prefix) else tensor
+            for name, tensor in incumbent.items()
+        }
+
+
 def joint_mcts_head_state(model: torch.nn.Module) -> dict[str, torch.Tensor]:
     """Snapshot the independently trained heads, including their buffers."""
     return {

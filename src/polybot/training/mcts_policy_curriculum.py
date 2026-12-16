@@ -15,7 +15,12 @@ import torch
 from ..evaluation.mcts_benchmark import _terminal_map_scores, run_paired_pool_arm
 from ..infrastructure.model_io import save_model
 from .flat_experiments import model_fingerprint
-from .mcts_joint_fit import fit_joint_mcts_heads, joint_mcts_head_state, load_joint_mcts_head_state
+from .mcts_joint_fit import (
+    fit_joint_mcts_heads,
+    joint_mcts_head_state,
+    joint_mcts_head_variants,
+    load_joint_mcts_head_state,
+)
 from .mcts_joint_replay import joint_aux_replay
 from .mcts_policy_pairs import collect_mcts_policy_pairs
 from .mcts_value_stage import _fingerprint, _fresh_map_seed
@@ -42,6 +47,8 @@ class MCTSPolicyCurriculum:
     minimum_gain: float = 0.02
     replay_only: bool = False
     arena_max_moves: int | None = None
+    policy_fit_attempts: int = 1
+    candidate_screen_maps: int = 8
 
     def __post_init__(self):
         if self.collection_maps < 2 or not 2 <= self.minimum_arena_maps <= self.arena_maps:
@@ -53,6 +60,8 @@ class MCTSPolicyCurriculum:
             raise ValueError("terminal rollout batch size must be positive")
         if self.arena_max_moves is not None and self.arena_max_moves < 1:
             raise ValueError("arena move limit must be positive")
+        if self.policy_fit_attempts < 1 or self.candidate_screen_maps < 2:
+            raise ValueError("candidate selection requires positive fit attempts and at least two screen maps")
         if not 2 <= self.minimum_paired_repeats <= self.hypotheses * self.rollout_repeats:
             raise ValueError("paired continuation budget cannot meet the label threshold")
         if not np.isfinite(self.rollout_temperature) or self.rollout_temperature <= 0:
@@ -63,7 +72,7 @@ class MCTSPolicyCurriculum:
             raise ValueError("invalid policy anchor weight or admission margin")
 
 
-def _reserve_maps(path, seed, evaluation_seed, settings):
+def _reserve_maps(path, seed, evaluation_seed, settings, *, screen_candidates=False):
     with closing(sqlite3.connect(path, timeout=30)) as database, database:
         database.execute("CREATE TABLE IF NOT EXISTS maps (seed INTEGER PRIMARY KEY, split TEXT NOT NULL)")
         database.execute("BEGIN IMMEDIATE")
@@ -73,13 +82,19 @@ def _reserve_maps(path, seed, evaluation_seed, settings):
         if not settings.replay_only:
             requests.append(("mcts_policy_train", seed, settings.collection_maps))
         requests.append(("mcts_policy_arena", evaluation_seed, settings.arena_maps))
+        if screen_candidates:
+            requests.append(("mcts_policy_selection", evaluation_seed, settings.candidate_screen_maps))
         for split, preferred, count in requests:
             start = _fresh_map_seed(preferred, 2 * count, reserved)
             maps = tuple(range(start, start + count))
             database.executemany("INSERT INTO maps VALUES (?, ?)", ((value, split) for value in maps))
             schedules[split] = maps
             reserved.update(maps)
-    return schedules.get("mcts_policy_train", ()), schedules["mcts_policy_arena"]
+    return (
+        schedules.get("mcts_policy_train", ()),
+        schedules.get("mcts_policy_selection", ()),
+        schedules["mcts_policy_arena"],
+    )
 
 
 def _policy_replay(path, identity, examples, map_seeds, training_maps, capacity=2048):
@@ -184,6 +199,76 @@ def _policy_arena(arms, maps, settings):
     }
 
 
+def _select_policy_proposal(fit, fit_options, apply_head, incumbent, play, maps, attempts, *, joint):
+    """Choose one proposal by play on selection maps before touching the arena."""
+    minimum = max(2, ceil(0.75 * len(maps)))
+    incumbent_scores = _terminal_map_scores(*play("screen incumbent", True, maps))
+    report = {
+        "map_seeds": list(maps), "minimum_common_maps": minimum, "incumbent_terminal_maps": len(incumbent_scores),
+        "fit_attempts": [], "variants": [], "selected_variant": None,
+    }
+    if len(incumbent_scores) < minimum:
+        report["reason"] = "insufficient_incumbent_screen_maps"
+        return None, {}, report
+
+    eligible = []
+    try:
+        for attempt in range(1, attempts + 1):
+            apply_head(incumbent)
+            learning_rate = fit_options["learning_rate"] * 0.5 ** min(attempt - 1, 3)
+            seed = fit_options["seed"] + attempt - 1
+            print(f"MCTS candidate fit | attempt={attempt}/{attempts} | seed={seed} | lr={learning_rate:g}",
+                  flush=True)
+            fitted, metrics = fit(dict(fit_options, learning_rate=learning_rate, seed=seed))
+            report["fit_attempts"].append({"attempt": attempt, "seed": seed, "learning_rate": learning_rate, **metrics})
+            if fitted is None:
+                continue
+            variants = joint_mcts_head_variants(incumbent, fitted) if joint else (("policy", fitted),)
+            for scope, snapshot in variants:
+                label = f"fit-{attempt:02d}-{scope}"
+                apply_head(snapshot)
+                arm, games = play(f"screen {label}", True, maps)
+                scores = _terminal_map_scores(arm, games)
+                common = incumbent_scores.keys() & scores.keys()
+                row = {
+                    "variant": label, "attempt": attempt, "scope": scope, "terminal_maps": len(common),
+                    "score": None, "gain": None,
+                }
+                report["variants"].append(row)
+                if len(common) >= minimum:
+                    eligible.append((row, scores, snapshot, metrics))
+    finally:
+        apply_head(incumbent)
+
+    if not eligible:
+        report["reason"] = "no_fit_with_enough_screen_maps" if report["variants"] else "no_fitted_candidate"
+        return None, {}, report
+    common_maps = [
+        seed for seed in maps if seed in incumbent_scores and all(seed in scores for _, scores, _, _ in eligible)
+    ]
+    report["common_terminal_maps"] = common_maps
+    if len(common_maps) < minimum:
+        report["reason"] = "insufficient_common_screen_maps"
+        return None, {}, report
+
+    incumbent_score = sum(incumbent_scores[seed] for seed in common_maps) / len(common_maps)
+    report["incumbent_score"] = incumbent_score
+    for row, scores, _, _ in eligible:
+        row["score"] = sum(scores[seed] for seed in common_maps) / len(common_maps)
+        row["gain"] = row["score"] - incumbent_score
+        print(f"MCTS candidate screen | variant={row['variant']} | maps={len(common_maps)}/{len(maps)} | "
+              f"score={row['score']:.4f} | gain={row['gain']:+.4f}", flush=True)
+    # In a short screen a tie is common. Prefer changing fewer heads, then
+    # the gentler fit, before spending another full arena on the candidate.
+    selected, _, snapshot, metrics = max(
+        eligible, key=lambda entry: (entry[0]["gain"], entry[0]["scope"] != "joint", entry[0]["attempt"]),
+    )
+    report.update(selected_variant=selected["variant"], reason="selected")
+    print(f"MCTS candidate selected | variant={selected['variant']} | score={selected['score']:.4f} | "
+          f"gain={selected['gain']:+.4f}", flush=True)
+    return snapshot, metrics, report
+
+
 def run_mcts_policy_round(
     candidate, opponent, training, mcts, settings, *, evaluation_seed,
     seed_ledger, run_directory, replay_directory, replay_identity, pool_options, checkpoint_path, proposal=None,
@@ -213,7 +298,10 @@ def run_mcts_policy_round(
     if verified_turn_reply is not None:
         identity_data["verified_turn_reply"] = asdict(verified_turn_reply)
     identity = _fingerprint(identity_data)
-    collection_maps, arena_maps = _reserve_maps(seed_ledger, training.seed, evaluation_seed, settings)
+    collection_maps, screen_maps, arena_maps = _reserve_maps(
+        seed_ledger, training.seed, evaluation_seed, settings,
+        screen_candidates=proposal is None and settings.policy_fit_attempts > 1,
+    )
     report = {
         "run_directory": str(run_directory), "policy_accepted": False, "policy_checkpoint": None,
         "collection_maps": list(collection_maps), "arena_maps": list(arena_maps),
@@ -224,6 +312,25 @@ def run_mcts_policy_round(
     }
     if joint:
         report["verified_turn_reply"] = asdict(verified_turn_reply)
+        original = joint_mcts_head_state(candidate)
+
+        def apply_head(snapshot):
+            load_joint_mcts_head_state(candidate, snapshot)
+    else:
+        original = deepcopy(candidate.shared_action_policy.state_dict())
+        apply_head = candidate.shared_action_policy.load_state_dict
+    raw_options = dict(pool_options)
+    raw_options.pop("verified_turn_reply", None)
+
+    def play(label, search, maps):
+        evaluation = replace(training, seed=maps[0], max_moves=report["arena_max_moves"])
+        return run_paired_pool_arm(
+            candidate, opponent, evaluation, mcts, maps,
+            **{
+                **(pool_options if search else raw_options), "model_a_uses_mcts": search, "model_a_label": label,
+                "skip_failed_fixed_pairs": search,
+            },
+        )
 
     if proposal is None:
         auxiliary = []
@@ -255,51 +362,41 @@ def run_mcts_policy_round(
             learning_rate=settings.policy_learning_rate, seed=collection_maps[0] if collection_maps else training.seed,
             anchor_weight=settings.policy_anchor_weight,
         )
-        if joint:
-            head, fit = fit_joint_mcts_heads(candidate, replay, auxiliary, training, **fit_options)
+        def fit(options):
+            if joint:
+                return fit_joint_mcts_heads(candidate, replay, auxiliary, training, **options)
+            return fit_turn_plan_policy(candidate, replay, **options)
+
+        if screen_maps:
+            head, metrics, selection = _select_policy_proposal(
+                fit, fit_options, apply_head, original, play, screen_maps, settings.policy_fit_attempts, joint=joint,
+            )
+            report["candidate_selection"] = selection
+            if head is None:
+                report["reason"] = selection["reason"]
+                return report
         else:
-            head, fit = fit_turn_plan_policy(candidate, replay, **fit_options)
-        report["policy_fit"] = fit
+            head, metrics = fit(fit_options)
+        report["policy_fit"] = metrics
         if head is None:
-            report["reason"] = fit["reason"]
+            report["reason"] = metrics["reason"]
             return report
     else:
         head = joint_mcts_head_state(proposal) if joint else proposal.shared_action_policy.state_dict()
 
-    if joint:
-        original = joint_mcts_head_state(candidate)
-
-        def apply_head(state):
-            load_joint_mcts_head_state(candidate, state)
-    else:
-        original = deepcopy(candidate.shared_action_policy.state_dict())
-        apply_head = candidate.shared_action_policy.load_state_dict
-    raw_options = dict(pool_options)
-    raw_options.pop("verified_turn_reply", None)
-    arena_training = replace(training, seed=arena_maps[0], max_moves=report["arena_max_moves"])
-
-    def play(label, search):
-        return run_paired_pool_arm(
-            candidate, opponent, arena_training, mcts, arena_maps,
-            **{
-                **(pool_options if search else raw_options), "model_a_uses_mcts": search, "model_a_label": label,
-                "skip_failed_fixed_pairs": search,
-            },
-        )
-
     keep = False
     try:
-        if settings.replay_only and proposal is None:
+        if proposal is None:
             proposal_path = run_directory / "proposal.pt"
             apply_head(head)
             save_model(proposal_path, candidate, candidate.config)
             report["proposal_checkpoint"] = str(proposal_path)
             print(f"MCTS proposal saved | {proposal_path}", flush=True)
             apply_head(original)
-        arms = {"old_raw": play("incumbent raw", False), "old_mcts": play("incumbent MCTS", True)}
+        arms = {"old_raw": play("incumbent raw", False, arena_maps), "old_mcts": play("incumbent MCTS", True, arena_maps)}
         apply_head(head)
-        arms["new_raw"] = play("fitted raw", False)
-        arms["new_mcts"] = play("fitted MCTS", True)
+        arms["new_raw"] = play("fitted raw", False, arena_maps)
+        arms["new_mcts"] = play("fitted MCTS", True, arena_maps)
         arena = _policy_arena(arms, arena_maps, settings)
         report["policy_arena"] = arena
         if arena["passed"]:

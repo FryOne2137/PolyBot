@@ -6,8 +6,14 @@ import pytest
 import torch
 
 
-@pytest.mark.parametrize("three_turn", [False, True])
-def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(tmp_path, monkeypatch, capsys, three_turn):
+@pytest.mark.parametrize(("three_turn", "fit_args", "attempts", "screen_maps"), [
+    (False, (), 1, 8),
+    (True, (), 2, 8),
+    (True, ("--policy-fit-attempts", "1", "--candidate-screen-maps", "6"), 1, 6),
+])
+def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(
+    tmp_path, monkeypatch, capsys, three_turn, fit_args, attempts, screen_maps,
+):
     scripts = Path(__file__).resolve().parents[1] / "scripts"
     monkeypatch.syspath_prepend(str(scripts))
     import train_mcts_policy as script
@@ -28,6 +34,9 @@ def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(tmp_pat
         assert (mcts.simulations, mcts.particles) == ((64, 2) if three_turn else (16, 4))
         assert mcts.search_top_actions == 5
         assert pool_options["leaf_value_scale"] == pool_options["opponent_leaf_value_scale"] == 0.125
+        assert settings.policy_fit_attempts == attempts
+        assert settings.candidate_screen_maps == screen_maps
+        assert "policy_fit_attempts" not in replay_identity and "candidate_screen_maps" not in replay_identity
         if three_turn:
             config = pool_options["verified_turn_reply"]
             assert replay_identity["pool"]["verified_turn_reply"] == asdict(config)
@@ -48,6 +57,10 @@ def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(tmp_pat
                 "three_turn_attempted_roots": 4, "three_turn_scored_roots": 3, "three_turn_changed_moves": 2,
             }], "targets": 1}
         if accepted:
+            if attempts > 1:
+                report["candidate_selection"] = {
+                    "selected_variant": "fit_001_value", "variants": [{"name": "fit_001_value"}],
+                }
             report["policy_arena"] = {
                 "valid": True, "terminal_maps": [11, 12], "failed_comparisons": [],
                 "planned_maps": 2, "minimum_terminal_maps": 2,
@@ -60,7 +73,7 @@ def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(tmp_pat
         "--model-in", "incumbent.pt", "--opponent", "opponent.pt", "--device", "cpu",
         "--checkpoint-dir", str(tmp_path / "models"), "--replay-dir", str(tmp_path / "replay"),
         "--project", str(tmp_path), "--seed", "101", "--evaluation-seed", "201", "--rounds", "2",
-        "--search-top-actions", "5", "--value-scale", "0.125",
+        "--search-top-actions", "5", "--value-scale", "0.125", *fit_args,
     ]
     if three_turn:
         args.extend(("--three-turn", "--three-turn-reply-max-actions", "70", "--three-turn-next-max-actions", "40",
@@ -76,6 +89,9 @@ def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(tmp_pat
     assert report["rounds"][0]["reason"] == "insufficient_verified_moves"
     assert report["rounds"][1]["policy_accepted"]
     assert report["incumbent"] == str(calls[1][2])
+    if attempts > 1:
+        assert report["rounds"][1]["selected_variant"] == "fit_001_value"
+        assert report["rounds"][1]["candidate_variants"] == 1
     output = capsys.readouterr().out
     assert ("MCTS policy arena | maps=2/2 | required=2 | old_raw=0.2500 | old_mcts=0.5000 | new_raw=0.5000 | "
             "new_mcts=1.0000 | failed=none") in output
@@ -99,6 +115,7 @@ def test_native_policy_cli_reports_proposal_and_keeps_replay_move_limit(tmp_path
     def run_round(model, frozen, training, mcts, settings, *, run_directory, replay_identity, **kwargs):
         assert model is models["incumbent.pt"] and frozen is models["opponent.pt"]
         assert settings.replay_only and settings.arena_max_moves == 2200
+        assert settings.policy_fit_attempts == (1 if evaluate_saved else 2)
         assert training.max_moves == replay_identity["max_moves"] == 1600
         assert "replay_only" not in replay_identity and "arena_max_moves" not in replay_identity
         if evaluate_saved:

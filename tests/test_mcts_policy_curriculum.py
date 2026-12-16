@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from polybot.config import MCTSConfig, TrainingConfig
+from polybot.evaluation.verified_turn_reply import VerifiedTurnReplyConfig
 from polybot.training import mcts_policy_curriculum as curriculum
 from polybot.training.turn_plan_policy import TurnPlanPolicyTarget
 
@@ -74,9 +75,10 @@ def test_native_policy_arena_uses_only_common_terminal_maps_after_belief_recover
 def test_native_policy_replay_and_arena_never_reuse_the_same_map(tmp_path):
     settings = curriculum.MCTSPolicyCurriculum(collection_maps=2)
     ledger = tmp_path / "maps.sqlite"
-    first, first_arena = curriculum._reserve_maps(ledger, 101, 101, settings)
-    second, second_arena = curriculum._reserve_maps(ledger, 101, 101, settings)
-    assert len(set(first + first_arena + second + second_arena)) == 36
+    first, first_screen, first_arena = curriculum._reserve_maps(ledger, 101, 101, settings, screen_candidates=True)
+    second, second_screen, second_arena = curriculum._reserve_maps(ledger, 101, 101, settings, screen_candidates=True)
+    all_maps = first + first_screen + first_arena + second + second_screen + second_arena
+    assert len(set(all_maps)) == len(all_maps) == 52
 
     target = TurnPlanPolicyTarget(torch.ones(2, 4), torch.tensor([0.3, 0.7]), 1)
     cached, maps = curriculum._policy_replay(ledger, "a", [target], [first[0]], first)
@@ -85,6 +87,8 @@ def test_native_policy_replay_and_arena_never_reuse_the_same_map(tmp_path):
     assert cached[0].index == target.index
     with pytest.raises(ValueError, match="collection maps"):
         curriculum._policy_replay(ledger, "a", [target], [first_arena[0]], second)
+    with pytest.raises(ValueError, match="collection maps"):
+        curriculum._policy_replay(ledger, "a", [target], [first_screen[0]], second)
     assert curriculum._policy_replay(ledger, "b", [], [], second) == ([], set())
     assert curriculum._policy_replay(ledger, "a", [], [], second)[1] == {first[0]}
     preference = replace(target, comparison_index=0, preference=0.0, preference_weight=0.5)
@@ -96,7 +100,7 @@ def test_native_policy_replay_and_arena_never_reuse_the_same_map(tmp_path):
 
 @pytest.mark.parametrize("candidate_wins", [False, True])
 @pytest.mark.parametrize("three_turn", [False, True])
-def test_native_policy_saves_only_after_held_out_admission(monkeypatch, tmp_path, candidate_wins, three_turn):
+def test_native_policy_saves_proposal_before_held_out_admission(monkeypatch, tmp_path, candidate_wins, three_turn):
     candidate = torch.nn.Module()
     candidate.shared_action_policy = torch.nn.Linear(4, 1)
     candidate.value_head = torch.nn.Linear(4, 1)
@@ -109,8 +113,6 @@ def test_native_policy_saves_only_after_held_out_admission(monkeypatch, tmp_path
     pool_options = {}
     mcts = MCTSConfig()
     if three_turn:
-        from polybot.evaluation.verified_turn_reply import VerifiedTurnReplyConfig
-
         pool_options["verified_turn_reply"] = VerifiedTurnReplyConfig()
         mcts = MCTSConfig(simulations=64, particles=2)
 
@@ -127,6 +129,7 @@ def test_native_policy_saves_only_after_held_out_admission(monkeypatch, tmp_path
 
     def play(*args, model_a_uses_mcts, **kwargs):
         maps = args[4]
+        assert (tmp_path / "proposal.pt").is_file()
         assert collected.isdisjoint(maps)
         assert kwargs["skip_failed_fixed_pairs"] == model_a_uses_mcts
         if model_a_uses_mcts and three_turn:
@@ -162,10 +165,110 @@ def test_native_policy_saves_only_after_held_out_admission(monkeypatch, tmp_path
     )
     assert report["mode"] == ("three_turn" if three_turn else "native_mcts")
     assert report["training_heads"] == (["policy", "value", "belief"] if three_turn else ["policy"])
+    assert report["proposal_checkpoint"] == str(tmp_path / "proposal.pt")
     assert report["policy_accepted"] == path.exists() == candidate_wins
     if not candidate_wins:
         for name, weight in candidate.state_dict().items():
             assert torch.equal(weight, original[name])
+
+
+@pytest.mark.parametrize("valid_screen", [True, False])
+def test_joint_mcts_screens_two_fits_before_promotion(monkeypatch, tmp_path, valid_screen):
+    candidate = torch.nn.Module()
+    candidate.config = None
+    heads = ("shared_action_policy", "value_head", "belief_heads")
+    for head in heads:
+        candidate.add_module(head, torch.nn.Linear(4, 1))
+    with torch.no_grad():
+        for weight in candidate.parameters():
+            weight.zero_()
+
+    original = curriculum.joint_mcts_head_state(candidate)
+    fits = []
+    train_maps = ()
+    screens, arena, saves = [], [], []
+    proposal_path = tmp_path / "proposal.pt"
+    checkpoint_path = tmp_path / "accepted.pt"
+
+    def collect(model, opponent, training, mcts, maps, *, auxiliary_out, **kwargs):
+        nonlocal train_maps
+        train_maps = maps
+        target = TurnPlanPolicyTarget(torch.ones(2, 4), torch.tensor([0.3, 0.7]), 1)
+        auxiliary_out.extend(SimpleNamespace(value_loss_weight=1, hidden_mask=np.ones(1, dtype=bool)) for _ in maps)
+        return [target] * len(maps), {"valid": True, "target_map_seeds": list(maps)}
+
+    def fit(model, policy, auxiliary, training, *, seed, learning_rate, **kwargs):
+        for name, weight in model.state_dict().items():
+            torch.testing.assert_close(weight, original[name])
+        assert len(policy) == len(auxiliary) == 2
+        fits.append((seed, learning_rate))
+        return {name: torch.full_like(weight, len(fits)) for name, weight in original.items()}, {
+            "updates": 1, "policy_updates": 1, "value_updates": 1, "belief_updates": 1,
+        }
+
+    def play(model, opponent, training, mcts, maps, *, model_a_label, model_a_uses_mcts, **kwargs):
+        assert set(maps).isdisjoint(train_maps)
+        markers = tuple(getattr(model, head).weight[0, 0].item() for head in heads)
+        if model_a_label.startswith("screen "):
+            screens.append((model_a_label, maps, markers))
+            assert model_a_uses_mcts and not proposal_path.exists()
+            best = markers == (0, 2, 0)
+            truncated = maps[:1] if best else ()
+            if not valid_screen and model_a_label != "screen incumbent":
+                truncated = maps[:2]
+            return _play_scores(maps, (float(best), 1.0), truncated=truncated)
+        arena.append((model_a_label, maps, markers))
+        assert proposal_path.is_file()
+        wins = model_a_uses_mcts and model_a_label == "fitted MCTS"
+        return _play_scores(maps, (float(wins), 1.0))
+
+    def save(path, model, config):
+        for name, weight in model.state_dict().items():
+            expected = torch.full_like(weight, 2) if name.startswith("value_head.") else original[name]
+            torch.testing.assert_close(weight, expected)
+        saves.append(path)
+        path.touch()
+
+    monkeypatch.setattr(curriculum, "collect_mcts_policy_pairs", collect)
+    monkeypatch.setattr(curriculum, "joint_aux_replay", lambda _path, _identity, rows, _maps: rows)
+    monkeypatch.setattr(curriculum, "fit_joint_mcts_heads", fit)
+    monkeypatch.setattr(curriculum, "run_paired_pool_arm", play)
+    monkeypatch.setattr(curriculum, "save_model", save)
+    report = curriculum.run_mcts_policy_round(
+        candidate, torch.nn.Module(), TrainingConfig(seed=101), MCTSConfig(simulations=64, particles=2),
+        curriculum.MCTSPolicyCurriculum(
+            collection_maps=2, arena_maps=6, minimum_arena_maps=6, minimum_positive_positions=2,
+            policy_fit_attempts=2, candidate_screen_maps=4,
+        ),
+        evaluation_seed=101, seed_ledger=tmp_path / "maps.sqlite", run_directory=tmp_path,
+        replay_directory=tmp_path, replay_identity={}, pool_options={"verified_turn_reply": VerifiedTurnReplyConfig()},
+        checkpoint_path=checkpoint_path,
+    )
+    screen_maps = screens[0][1]
+    assert fits == [(train_maps[0], 0.0001), (train_maps[0] + 1, 0.00005)]
+    assert len(screens) == 9 and all(maps == screen_maps for _, maps, _ in screens)
+    assert screens[0] == ("screen incumbent", screen_maps, (0, 0, 0))
+    selection = report["candidate_selection"]
+    assert len(selection["variants"]) == 8
+    assert selection["map_seeds"] == list(screen_maps)
+    if not valid_screen:
+        assert not arena and not saves
+        assert report["reason"] == "no_fit_with_enough_screen_maps"
+        assert selection["selected_variant"] is None and not report["policy_accepted"]
+        for name, weight in candidate.state_dict().items():
+            torch.testing.assert_close(weight, original[name])
+        return
+
+    arena_maps = arena[0][1]
+    assert set(screen_maps).isdisjoint(arena_maps)
+    assert arena == [
+        ("incumbent raw", arena_maps, (0, 0, 0)), ("incumbent MCTS", arena_maps, (0, 0, 0)),
+        ("fitted raw", arena_maps, (0, 2, 0)), ("fitted MCTS", arena_maps, (0, 2, 0)),
+    ]
+    assert saves == [proposal_path, checkpoint_path]
+    assert selection["common_terminal_maps"] == list(screen_maps[1:])
+    assert selection["selected_variant"] == "fit-02-value"
+    assert report["policy_accepted"] and report["policy_checkpoint"] == str(checkpoint_path)
 
 
 def test_replay_only_keeps_proposal_for_a_fresh_arena(monkeypatch, tmp_path):
@@ -181,7 +284,7 @@ def test_replay_only_keeps_proposal_for_a_fresh_arena(monkeypatch, tmp_path):
         collection_maps=2, arena_maps=2, minimum_arena_maps=2, minimum_positive_positions=2,
     )
     ledger = tmp_path / "maps.sqlite"
-    train_maps, previous_arena = curriculum._reserve_maps(ledger, 101, 101, settings)
+    train_maps, _, previous_arena = curriculum._reserve_maps(ledger, 101, 101, settings)
     identity = curriculum._fingerprint({"candidate": curriculum.model_fingerprint(candidate)})
     target = TurnPlanPolicyTarget(torch.ones(2, 4), torch.tensor([0.3, 0.7]), 1)
     curriculum._policy_replay(ledger, identity, [target, target], train_maps, train_maps)
@@ -234,9 +337,11 @@ def test_replay_only_keeps_proposal_for_a_fresh_arena(monkeypatch, tmp_path):
         torch.testing.assert_close(weight, original[name])
 
     retest = curriculum.run_mcts_policy_round(
-        candidate, torch.nn.Module(), training, MCTSConfig(), replay_only, proposal=proposal, **options,
+        candidate, torch.nn.Module(), training, MCTSConfig(), replace(replay_only, policy_fit_attempts=2),
+        proposal=proposal, **options,
     )
     assert fitted == [2]
     assert len(seen) == 8 and len(set(seen[4:])) == 1
     assert set(report["arena_maps"]).isdisjoint(retest["arena_maps"])
+    assert "candidate_selection" not in retest
     assert retest["reason"] == report["reason"]

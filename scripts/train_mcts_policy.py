@@ -59,6 +59,14 @@ def _arguments(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argpars
                         help="Minimum verified replay examples (either preferred move in three-turn mode)")
     parser.add_argument("--policy-updates", type=int, default=defaults.policy_updates,
                         help="Optimizer updates per fit; --three-turn updates policy, value and belief together")
+    parser.add_argument(
+        "--policy-fit-attempts", type=int,
+        help="Fits per round, defaulting to two for three-turn training and one otherwise",
+    )
+    parser.add_argument(
+        "--candidate-screen-maps", type=int, default=defaults.candidate_screen_maps,
+        help="Held-out paired maps for choosing a candidate before promotion",
+    )
     parser.add_argument("--policy-learning-rate", type=float, default=defaults.policy_learning_rate,
                         help="Learning rate for the heads being fitted")
     parser.add_argument("--policy-anchor-weight", type=float, default=defaults.policy_anchor_weight)
@@ -95,6 +103,8 @@ def _arguments(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argpars
         args.replay_only = True
         if args.proposal_in.resolve() in (args.model_in.resolve(), args.opponent.resolve()):
             parser.error("--proposal-in must identify a separate checkpoint from --model-in and --opponent")
+    if args.policy_fit_attempts is None:
+        args.policy_fit_attempts = 2 if args.three_turn and args.proposal_in is None else 1
     if args.arena_max_moves is not None and args.arena_max_moves < 1:
         parser.error("--arena-max-moves must be positive")
     if args.simulations is None:
@@ -163,6 +173,7 @@ def main(argv: list[str] | None = None) -> None:
             policy_learning_rate=args.policy_learning_rate, policy_anchor_weight=args.policy_anchor_weight,
             minimum_gain=args.minimum_gain,
             replay_only=args.replay_only, arena_max_moves=args.arena_max_moves,
+            policy_fit_attempts=args.policy_fit_attempts, candidate_screen_maps=args.candidate_screen_maps,
         )
         mcts = MCTSConfig(
             simulations=args.simulations, particles=args.particles, temperature=0.0, root_dirichlet_epsilon=0.0,
@@ -265,6 +276,10 @@ def main(argv: list[str] | None = None) -> None:
             "proposal_checkpoint": str(round_proposal) if round_proposal is not None else None,
             "summary": str(child.directory / "summary.json"),
         }
+        selection = report.get("candidate_selection")
+        if selection is not None:
+            summary["selected_variant"] = selection["selected_variant"]
+            summary["candidate_variants"] = len(selection["variants"])
         results.append(summary)
         run.event("mcts_policy_round", **summary)
         print(f"MCTS policy round {index}/{args.rounds} | accepted={int(summary['policy_accepted'])} | "

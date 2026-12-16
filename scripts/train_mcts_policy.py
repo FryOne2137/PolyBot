@@ -41,8 +41,9 @@ def _arguments(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argpars
     parser.add_argument("--replay-dir", type=Path, required=True, help="Keep this directory when resuming an incumbent")
     parser.add_argument("--rounds", type=int, default=1)
     parser.add_argument("--evaluation-seed", type=int, required=True)
-    parser.add_argument("--replay-only", action="store_true", help="Fit from saved replay, then run the held-out arena")
+    parser.add_argument("--replay-only", action="store_true", help="Fit from saved replay without collecting new games")
     parser.add_argument("--proposal-in", type=Path, help="Run the held-out arena for a saved proposal without fitting it")
+    parser.add_argument("--screen-only", action="store_true", help="Select and save a proposal after candidate screening")
     parser.add_argument("--collection-maps", type=int, default=defaults.collection_maps)
     parser.add_argument("--arena-maps", type=int, default=defaults.arena_maps)
     parser.add_argument("--minimum-arena-maps", type=int, default=defaults.minimum_arena_maps)
@@ -58,14 +59,26 @@ def _arguments(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argpars
     parser.add_argument("--minimum-positive-positions", type=int, default=defaults.minimum_positive_positions,
                         help="Minimum verified replay examples (either preferred move in three-turn mode)")
     parser.add_argument("--policy-updates", type=int, default=defaults.policy_updates,
-                        help="Optimizer updates per fit; --three-turn updates policy, value and belief together")
+                        help="Optimizer updates per fit, or per block with --policy-fit-blocks")
     parser.add_argument(
         "--policy-fit-attempts", type=int,
         help="Fits per round, defaulting to two for three-turn training and one otherwise",
     )
     parser.add_argument(
+        "--policy-fit-blocks", type=int, default=defaults.policy_fit_blocks,
+        help="Sequential training blocks per three-turn round. Use at least two blocks, or zero to disable",
+    )
+    parser.add_argument(
         "--candidate-screen-maps", type=int, default=defaults.candidate_screen_maps,
-        help="Held-out paired maps for choosing a candidate before promotion",
+        help="Paired maps for the first candidate screen",
+    )
+    parser.add_argument(
+        "--candidate-screen-finalists", type=int, default=defaults.candidate_screen_finalists,
+        help="Number of candidates to advance to a second screen",
+    )
+    parser.add_argument(
+        "--candidate-confirmation-maps", type=int, default=defaults.candidate_confirmation_maps,
+        help="Fresh paired maps for the finalists. Zero skips the second screen",
     )
     parser.add_argument("--policy-learning-rate", type=float, default=defaults.policy_learning_rate,
                         help="Learning rate for the heads being fitted")
@@ -99,7 +112,15 @@ def _arguments(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argpars
     )
     three_turn.add_argument("--three-turn-min-gain", type=float, default=0.05)
     args = parser.parse_args(argv)
+    if args.policy_fit_blocks:
+        if args.policy_fit_blocks < 2 or not args.three_turn:
+            parser.error("--policy-fit-blocks requires --three-turn and at least two blocks")
+        if args.policy_fit_attempts is not None or args.proposal_in is not None:
+            parser.error("--policy-fit-blocks is mutually exclusive with --policy-fit-attempts and --proposal-in")
+        args.policy_fit_attempts = 1
     if args.proposal_in is not None:
+        if args.screen_only:
+            parser.error("--screen-only and --proposal-in are mutually exclusive")
         args.replay_only = True
         if args.proposal_in.resolve() in (args.model_in.resolve(), args.opponent.resolve()):
             parser.error("--proposal-in must identify a separate checkpoint from --model-in and --opponent")
@@ -173,7 +194,10 @@ def main(argv: list[str] | None = None) -> None:
             policy_learning_rate=args.policy_learning_rate, policy_anchor_weight=args.policy_anchor_weight,
             minimum_gain=args.minimum_gain,
             replay_only=args.replay_only, arena_max_moves=args.arena_max_moves,
-            policy_fit_attempts=args.policy_fit_attempts, candidate_screen_maps=args.candidate_screen_maps,
+            policy_fit_attempts=args.policy_fit_attempts, policy_fit_blocks=args.policy_fit_blocks,
+            candidate_screen_maps=args.candidate_screen_maps,
+            screen_only=args.screen_only, candidate_screen_finalists=args.candidate_screen_finalists,
+            candidate_confirmation_maps=args.candidate_confirmation_maps,
         )
         mcts = MCTSConfig(
             simulations=args.simulations, particles=args.particles, temperature=0.0, root_dirichlet_epsilon=0.0,

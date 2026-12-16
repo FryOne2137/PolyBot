@@ -100,8 +100,12 @@ def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(
         assert report["verified_turn_reply"]["max_next_turn_actions"] == 40
 
 
-@pytest.mark.parametrize("evaluate_saved", [False, True])
-def test_native_policy_cli_reports_proposal_and_keeps_replay_move_limit(tmp_path, monkeypatch, capsys, evaluate_saved):
+@pytest.mark.parametrize(("evaluate_saved", "screen_only", "blocks"), [
+    (False, False, 0), (True, False, 0), (False, True, 0), (False, True, 10),
+])
+def test_native_policy_cli_reports_proposal_and_keeps_replay_move_limit(
+    tmp_path, monkeypatch, capsys, evaluate_saved, screen_only, blocks,
+):
     scripts = Path(__file__).resolve().parents[1] / "scripts"
     monkeypatch.syspath_prepend(str(scripts))
     import train_mcts_policy as script
@@ -115,9 +119,18 @@ def test_native_policy_cli_reports_proposal_and_keeps_replay_move_limit(tmp_path
     def run_round(model, frozen, training, mcts, settings, *, run_directory, replay_identity, **kwargs):
         assert model is models["incumbent.pt"] and frozen is models["opponent.pt"]
         assert settings.replay_only and settings.arena_max_moves == 2200
-        assert settings.policy_fit_attempts == (1 if evaluate_saved else 2)
+        assert settings.policy_fit_attempts == (1 if evaluate_saved or blocks else 2)
+        assert settings.policy_fit_blocks == blocks
+        if blocks:
+            assert settings.policy_updates == 8
+        assert settings.screen_only is screen_only
+        assert settings.candidate_screen_finalists == (2 if screen_only else 3)
+        assert settings.candidate_confirmation_maps == (8 if screen_only else 0)
         assert training.max_moves == replay_identity["max_moves"] == 1600
         assert "replay_only" not in replay_identity and "arena_max_moves" not in replay_identity
+        assert not {
+            "screen_only", "candidate_screen_finalists", "candidate_confirmation_maps", "policy_fit_blocks",
+        } & replay_identity.keys()
         if evaluate_saved:
             proposal = kwargs["proposal"]
             assert proposal is models["saved.pt"] and not proposal.training
@@ -127,16 +140,20 @@ def test_native_policy_cli_reports_proposal_and_keeps_replay_move_limit(tmp_path
         return {
             "policy_accepted": False,
             "proposal_checkpoint": None if evaluate_saved else run_directory / "proposal.pt",
-            "reason": "gameplay_gain_not_confirmed",
+            "reason": "candidate_screen_complete" if screen_only else "gameplay_gain_not_confirmed",
         }
 
     monkeypatch.setattr(script, "run_mcts_policy_round", run_round)
+    screen_args = ("--screen-only", "--candidate-screen-finalists", "2", "--candidate-confirmation-maps", "8")
+    block_args = ("--policy-fit-blocks", str(blocks), "--policy-updates", "8") if blocks else ()
     script.main([
         "--model-in", "incumbent.pt", "--opponent", "opponent.pt", "--device", "cpu",
         "--checkpoint-dir", str(tmp_path / "models"), "--replay-dir", str(tmp_path / "replay"),
         "--project", str(tmp_path), "--seed", "101", "--evaluation-seed", "201", "--three-turn",
         "--arena-max-moves", "2200",
         *(("--proposal-in", str(saved_proposal)) if evaluate_saved else ("--replay-only",)),
+        *(screen_args if screen_only else ()),
+        *block_args,
     ])
 
     run_directory = tmp_path / "mcts_policy" / "train"
@@ -145,6 +162,8 @@ def test_native_policy_cli_reports_proposal_and_keeps_replay_move_limit(tmp_path
     assert report["proposal_checkpoint"] == report["rounds"][0]["proposal_checkpoint"] == str(proposal)
     assert not report["rounds"][0]["policy_accepted"]
     assert report["incumbent"] == "incumbent.pt"
+    if screen_only:
+        assert report["rounds"][0]["reason"] == "candidate_screen_complete"
     assert f"checkpoint={proposal}" in capsys.readouterr().out
 
 
@@ -162,3 +181,39 @@ def test_native_policy_cli_rejects_proposal_aliasing_an_input_checkpoint(tmp_pat
         ])
     assert error.value.code == 2
     assert "--proposal-in must identify a separate checkpoint" in capsys.readouterr().err
+
+
+def test_native_policy_cli_rejects_screen_only_with_saved_proposal(monkeypatch, capsys):
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    import train_mcts_policy as script
+
+    with pytest.raises(SystemExit) as error:
+        script._arguments([
+            "--model-in", "incumbent.pt", "--opponent", "opponent.pt",
+            "--checkpoint-dir", "models", "--replay-dir", "replay",
+            "--evaluation-seed", "201", "--screen-only", "--proposal-in", "saved.pt",
+        ])
+    assert error.value.code == 2
+    assert "--screen-only and --proposal-in are mutually exclusive" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("flags", "message"), [
+    (("--three-turn", "--policy-fit-blocks", "1"), "requires --three-turn and at least two blocks"),
+    (("--policy-fit-blocks", "10"), "requires --three-turn and at least two blocks"),
+    (("--three-turn", "--policy-fit-blocks", "10", "--policy-fit-attempts", "2"), "is mutually exclusive"),
+    (("--three-turn", "--policy-fit-blocks", "10", "--proposal-in", "saved.pt"), "is mutually exclusive"),
+])
+def test_native_policy_cli_rejects_incompatible_block_options(monkeypatch, capsys, flags, message):
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    import train_mcts_policy as script
+
+    with pytest.raises(SystemExit) as error:
+        script._arguments([
+            "--model-in", "incumbent.pt", "--opponent", "opponent.pt",
+            "--checkpoint-dir", "models", "--replay-dir", "replay",
+            "--evaluation-seed", "201", *flags,
+        ])
+    assert error.value.code == 2
+    assert f"--policy-fit-blocks {message}" in capsys.readouterr().err

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 
 import numpy as np
 import torch
@@ -85,8 +86,10 @@ def fit_joint_mcts_heads(
     learning_rate: float,
     seed: int,
     anchor_weight: float = 0.5,
+    optimizer_state: dict | None = None,
+    optimizer_state_out: dict | None = None,
 ) -> tuple[dict[str, torch.Tensor] | None, dict]:
-    """Propose one head checkpoint from simultaneous policy, value and belief updates."""
+    """Propose fitted heads and optionally snapshot AdamW state for the next block."""
     head_weights = (training.policy_weight, training.value_weight, training.belief_weight)
     if (updates < 1 or batch_size < 1 or not np.isfinite(learning_rate) or learning_rate <= 0
             or not 0 <= anchor_weight < 1 or not all(np.isfinite(weight) and weight > 0 for weight in head_weights)):
@@ -121,6 +124,10 @@ def fit_joint_mcts_heads(
         for parameter, _, _, in_head in parameter_states:
             parameter.requires_grad_(in_head)
         optimizer = torch.optim.AdamW(head_parameters, lr=learning_rate, weight_decay=0)
+        if optimizer_state is not None:
+            optimizer.load_state_dict(deepcopy(optimizer_state))
+            for group in optimizer.param_groups:
+                group["lr"] = learning_rate
         for _ in range(updates):
             policy_indices = rng.choice(len(policy_examples), size=min(batch_size, len(policy_examples)), replace=False)
             policy_batch = [policy_examples[index] for index in policy_indices]
@@ -155,6 +162,17 @@ def fit_joint_mcts_heads(
         metrics = torch.stack(losses).mean(dim=0).cpu().tolist()
         names = ("loss", "policy_loss", "value_loss", "belief_loss", "belief_consistency_loss", "belief_bridge_loss")
         report.update({f"mean_{name}": value for name, value in zip(names, metrics, strict=True)})
+        if optimizer_state_out is not None:
+            state = optimizer.state_dict()
+            if any(
+                not torch.isfinite(value).all()
+                for values in state["state"].values() for value in values.values()
+                if isinstance(value, torch.Tensor)
+            ):
+                return None, {**report, "reason": "nonfinite_joint_fit"}
+            snapshot = deepcopy(state)
+            optimizer_state_out.clear()
+            optimizer_state_out.update(snapshot)
         return proposal, {**report, "reason": "joint_fit_complete"}
     finally:
         load_joint_mcts_head_state(candidate, start)

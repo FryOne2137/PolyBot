@@ -1,3 +1,4 @@
+from copy import deepcopy
 from dataclasses import replace
 
 import numpy as np
@@ -82,12 +83,44 @@ def test_joint_mcts_fit_updates_all_three_heads_in_one_step_and_restores_model(c
 
 def test_joint_mcts_requires_a_terminal_target_to_fit():
     model, target = _model_and_target()
+    optimizer_state = {"untouched": True}
     proposal, report = fit_joint_mcts_heads(
         model, [target], [_example(terminal=False, hidden=True)], TrainingConfig(map_size=3),
         updates=1, batch_size=1, learning_rate=1e-3, seed=7,
+        optimizer_state_out=optimizer_state,
     )
     assert proposal is None and report["updates"] == 0
     assert report["reason"] == "insufficient_joint_training_labels"
+    assert optimizer_state == {"untouched": True}
+
+
+def test_joint_mcts_fit_resumes_adamw_without_mutating_previous_state():
+    model, target = _model_and_target()
+    examples = [_example(terminal=True, hidden=True)]
+    training = TrainingConfig(map_size=3)
+    first_optimizer = {}
+    first_heads, _ = fit_joint_mcts_heads(
+        model, [target], examples, training, updates=1, batch_size=1, seed=7,
+        learning_rate=1e-3, optimizer_state_out=first_optimizer,
+    )
+    assert first_heads is not None and first_optimizer["state"]
+    load_joint_mcts_head_state(model, first_heads)
+    previous_optimizer = deepcopy(first_optimizer)
+
+    next_optimizer = {}
+    next_heads, report = fit_joint_mcts_heads(
+        model, [target], examples, training, updates=1, batch_size=1, seed=8,
+        learning_rate=5e-4, optimizer_state=first_optimizer, optimizer_state_out=next_optimizer,
+    )
+    assert next_heads is not None and report["updates"] == 1
+    assert first_optimizer["param_groups"][0]["lr"] == 1e-3
+    assert next_optimizer["param_groups"][0]["lr"] == 5e-4
+    assert first_optimizer["state"].keys() == next_optimizer["state"].keys()
+    for parameter, previous_state in first_optimizer["state"].items():
+        torch.testing.assert_close(previous_state, previous_optimizer["state"][parameter])
+        assert previous_state["step"].item() == 1
+        assert next_optimizer["state"][parameter]["step"].item() == 2
+    torch.testing.assert_close(joint_mcts_head_state(model), first_heads)
 
 
 def test_joint_mcts_malformed_snapshot_does_not_change_any_head():

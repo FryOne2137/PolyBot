@@ -88,6 +88,91 @@ def test_native_fixed_map_evaluation_can_isolate_a_belief_failure(
         assert "pair_skipped" not in log
 
 
+def test_verified_training_keeps_exhausted_action_mismatch_as_private_label(monkeypatch):
+    from polybot.evaluation.verified_turn_reply import VerifiedTurnReply, VerifiedTurnReplyConfig
+    from polybot.training import routed_self_play_pool as routed
+
+    model = PolicyValueBeliefNet(ModelConfig(
+        d_model=16, transformer_layers=1, attention_heads=4, belief_decoder_layers=1,
+        action_encoder_dim=16, action_encoder_heads=4, action_latent_count=4,
+    )).eval()
+    native_search = routed._evaluation_search_with_recovery
+    calls = 0
+    captures = []
+
+    def end_turn_policy(_search, request, rows):
+        policy = ((request["action_id"] == 0) & request["action_mask"]).astype(np.float32)
+        return policy, np.zeros(len(policy), dtype=np.float32)
+
+    def diagnostic(request, row):
+        tile = int(np.flatnonzero(request["map_tokens"][row, :, 0] == 0)[0])
+        return {
+            "env_id": row, "player": int(request["to_play"][row]), "reason": "legal_action_mismatch",
+            "extra_actions": [{"target_index": tile}],
+        }
+
+    def search_with_one_failure(search, request, active, **kwargs):
+        nonlocal calls
+        calls += 1
+        mask = kwargs["mcts_mask"]
+        if calls == 2:
+            np.testing.assert_array_equal(mask, [False, True, False, True])
+            # Slots 0 and 3 supply unrelated diagnostics. Only the exhausted
+            # candidate in slot 1 may become an example from the skipped pair.
+            raise routed.BeliefRecoveryRequired(
+                np.array([1]), "exhausted", [diagnostic(request, row) for row in (0, 1, 3)],
+            )
+        root, failures = native_search(search, request, active, **kwargs)
+        root["policy"][:] = (root["action_id"] == 0) & root["action_mask"]
+        if calls == 1:
+            search._capture_engine_action_constraints(
+                [diagnostic(request, 0), diagnostic(request, 1)], mask, request["to_play"], request, reset=False,
+            )
+        return root, failures
+
+    def conservative_beliefs(search, request, rows, particle_count, *_args):
+        worlds = search._actor_conservative_particles(request, rows, particle_count)
+        for selected, row in enumerate(rows):
+            tile = np.flatnonzero(request["map_tokens"][row, :, 0] == 0)[-1]
+            worlds[selected, 1, tile, 19] = 4
+        return worlds
+
+    def capture(indices, request, active, read_targets):
+        tiles = request["engine_action_constraint_tiles"]
+        scores = request["engine_action_constraint_scores"]
+        failed = request["engine_action_constraint_failed"]
+        assert tiles.dtype == np.bool_ and scores.dtype == np.float32
+        assert not (tiles & (request["map_tokens"][..., 0] != 0)).any()
+        assert not tiles[request["agent_id"] != 0].any()
+        assert read_targets().shape == request["map_tokens"].shape
+        captures.append((indices[active].tolist(), np.flatnonzero(tiles.any(axis=1)).tolist(), scores.tolist(),
+                         np.flatnonzero(failed).tolist()))
+
+    def public_action(_indices, request, _actions):
+        assert not any(name.startswith("engine_action_constraint_") for name in request)
+
+    monkeypatch.setattr(RoutedPoolSearch, "direct_policy_value", end_turn_policy)
+    monkeypatch.setattr(RoutedPoolSearch, "_actor_particles", conservative_beliefs)
+    monkeypatch.setattr(routed, "_evaluation_search_with_recovery", search_with_one_failure)
+    monkeypatch.setattr(VerifiedTurnReply, "refine", lambda _self, _request, _root, active, *_: np.zeros_like(active))
+    summary = routed.evaluate_matches_pool(
+        model, model, TrainingConfig(device="cpu", max_moves=2), MCTSConfig(simulations=64, particles=2), 4,
+        num_threads=1, max_envs=4, belief_retries=0,
+        map_seeds=(1827452149, 1827452149, 1827452150, 1827452150),
+        replace_failed_pairs=False, skip_failed_fixed_pairs=True, model_b_uses_mcts=False,
+        verified_turn_reply=VerifiedTurnReplyConfig(), action_callback=public_action,
+        training_position_callback=capture,
+    )
+    assert summary["partial_evaluation"] and summary["completed_games"] == 2
+    assert summary["three_turn_checked_belief_roots"] == 4
+    assert summary["three_turn_two_distinct_belief_roots"] == 3
+    assert captures == [
+        ([0, 1, 2, 3], [0], [2.0, 0.0, 0.0, 0.0], []),
+        ([1], [1], [0.0, 2.0, 0.0, 0.0], [1]),
+        ([2, 3], [], [0.0, 0.0, 0.0, 0.0], []),
+    ]
+
+
 def test_hidden_opponent_move_cannot_change_routed_leaf():
     model = PolicyValueBeliefNet(ModelConfig(
         d_model=16, transformer_layers=1, attention_heads=4, belief_decoder_layers=1,

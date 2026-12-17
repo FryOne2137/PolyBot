@@ -73,6 +73,30 @@ def test_native_policy_arena_uses_only_common_terminal_maps_after_belief_recover
     assert report["invalid_reason"] == "old_mcts: evaluation aborted"
 
 
+def test_candidate_screen_preserves_why_incumbent_hypotheses_failed():
+    maps = (11, 12, 13, 14)
+    _, completed = _play_scores(maps[2:], (0.0, 1.0))
+    failures = [{"map_seeds": [11, 11], "diagnostics": [{"reason": "legal_action_mismatch"}]}]
+    outcome = {
+        "valid": False, "partial_evaluation": True, "evaluation_skipped_pair_events": failures,
+        "three_turn_checked_belief_roots": 40, "three_turn_two_distinct_belief_roots": 30,
+    }
+
+    def play(label, search, schedule):
+        assert label == "confirm incumbent" and search and schedule == maps
+        return outcome, completed
+
+    report = {}
+    ranked = curriculum._screen_policy_variants(
+        [], None, None, play, maps, report, phase="confirm",
+    )
+    assert not ranked and report["reason"] == "insufficient_incumbent_screen_maps"
+    assert report["incumbent_belief"] == {
+        "checked_roots": 40, "two_distinct_roots": 30, "two_distinct_fraction": 0.75,
+        "skipped_pair_events": failures,
+    }
+
+
 def test_native_policy_replay_and_arena_never_reuse_the_same_map(tmp_path):
     settings = curriculum.MCTSPolicyCurriculum(collection_maps=2)
     ledger = tmp_path / "maps.sqlite"
@@ -381,6 +405,93 @@ def test_replay_only_keeps_proposal_for_a_fresh_arena(monkeypatch, tmp_path):
     assert set(report["arena_maps"]).isdisjoint(retest["arena_maps"])
     assert "candidate_selection" not in retest
     assert retest["reason"] == report["reason"]
+
+
+@pytest.mark.parametrize(
+    "confirmation_gain, arena_win",
+    [(-0.25, False), (0.0, False), (0.25, False), (0.25, True)],
+)
+def test_positive_confirmation_runs_existing_arena_on_fifty_fresh_maps(
+    monkeypatch, tmp_path, confirmation_gain, arena_win,
+):
+    candidate = torch.nn.Module()
+    candidate.config = None
+    candidate.shared_action_policy = torch.nn.Linear(1, 1, bias=False)
+    with torch.no_grad():
+        candidate.shared_action_policy.weight.zero_()
+    proposal_path = tmp_path / "proposal.pt"
+    checkpoint_path = tmp_path / "accepted.pt"
+    ledger = tmp_path / "maps.sqlite"
+    arena_calls = []
+    saved = []
+
+    def collect(model, opponent, training, mcts, maps, **kwargs):
+        target = TurnPlanPolicyTarget(torch.ones(2, 1), torch.tensor([0.3, 0.7]), 1)
+        return [target] * len(maps), {"valid": True, "target_map_seeds": list(maps)}
+
+    def fit(model, replay, **options):
+        return {"weight": torch.ones_like(model.shared_action_policy.weight)}, {"updates": 1}
+
+    def play(model, opponent, training, mcts, maps, *, model_a_label, model_a_uses_mcts, **kwargs):
+        if model_a_label.startswith("screen "):
+            scores = (1.0, 1.0) if model_a_label != "screen incumbent" else (0.0, 1.0)
+        elif model_a_label.startswith("confirm "):
+            scores = (0.0, 1.0) if model_a_label == "confirm incumbent" else (0.5, 0.5 + 2 * confirmation_gain)
+        else:
+            assert proposal_path.is_file()
+            arena_calls.append((model_a_label, model_a_uses_mcts, maps))
+            scores = (1.0, 1.0) if arena_win and model_a_label == "fitted MCTS" else (0.0, 1.0)
+        return _play_scores(maps, scores)
+
+    def save(path, model, config):
+        assert model.shared_action_policy.weight.item() == 1
+        path.touch()
+        saved.append(path)
+
+    monkeypatch.setattr(curriculum, "collect_mcts_policy_pairs", collect)
+    monkeypatch.setattr(curriculum, "fit_turn_plan_policy", fit)
+    monkeypatch.setattr(curriculum, "run_paired_pool_arm", play)
+    monkeypatch.setattr(curriculum, "save_model", save)
+    report = curriculum.run_mcts_policy_round(
+        candidate, torch.nn.Module(), TrainingConfig(seed=101), MCTSConfig(simulations=2, particles=1),
+        curriculum.MCTSPolicyCurriculum(
+            collection_maps=2, minimum_positive_positions=2, policy_fit_attempts=2, candidate_screen_maps=4,
+            candidate_screen_finalists=1, candidate_confirmation_maps=4, arena_maps=50, minimum_arena_maps=45,
+            arena_on_positive_screen=True,
+        ),
+        evaluation_seed=101, seed_ledger=ledger, run_directory=tmp_path, replay_directory=tmp_path,
+        replay_identity={}, pool_options={}, checkpoint_path=checkpoint_path,
+    )
+    selection = report["candidate_selection"]
+    assert selection["selected_gain"] == confirmation_gain
+    assert selection["variants"][0]["gain"] == 0.5
+    assert report["proposal_checkpoint"] == str(proposal_path)
+    with sqlite3.connect(ledger) as database:
+        reserved_arena = {
+            seed for (seed,) in database.execute("SELECT seed FROM maps WHERE split = 'mcts_policy_arena'")
+        }
+
+    if confirmation_gain <= 0.0:
+        assert report["reason"] == "candidate_confirmation_no_positive_gain"
+        assert not arena_calls and not reserved_arena and not report["arena_maps"]
+        assert "policy_arena" not in report and not report["policy_accepted"]
+    else:
+        arena_maps = tuple(report["arena_maps"])
+        assert len(arena_maps) == len(reserved_arena) == 50 and set(arena_maps) == reserved_arena
+        assert reserved_arena.isdisjoint(report["collection_maps"])
+        assert reserved_arena.isdisjoint(selection["map_seeds"])
+        assert reserved_arena.isdisjoint(selection["confirmation"]["map_seeds"])
+        assert arena_calls == [
+            ("incumbent raw", False, arena_maps), ("incumbent MCTS", True, arena_maps),
+            ("fitted raw", False, arena_maps), ("fitted MCTS", True, arena_maps),
+        ]
+        arena = report["policy_arena"]
+        assert arena["minimum_terminal_maps"] == 45
+        assert all(len(games) == 100 for games in arena["games"].values())
+        assert report["policy_accepted"] == arena_win
+        assert report["reason"] == ("arena_passed" if arena_win else "gameplay_gain_not_confirmed")
+    assert saved == ([proposal_path, checkpoint_path] if arena_win else [proposal_path])
+    assert candidate.shared_action_policy.weight.item() == float(arena_win)
 
 
 def test_joint_mcts_replay_runs_ten_blocks_and_rolls_back_moments(monkeypatch, tmp_path):

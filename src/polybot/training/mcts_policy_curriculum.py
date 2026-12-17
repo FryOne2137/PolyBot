@@ -53,6 +53,7 @@ class MCTSPolicyCurriculum:
     candidate_screen_finalists: int = 3
     candidate_confirmation_maps: int = 0
     policy_fit_blocks: int = 0
+    arena_on_positive_screen: bool = False
 
     def __post_init__(self):
         if self.collection_maps < 2 or not 2 <= self.minimum_arena_maps <= self.arena_maps:
@@ -76,6 +77,8 @@ class MCTSPolicyCurriculum:
             raise ValueError("use fit blocks or multiple independent fit attempts")
         if (self.screen_only or self.candidate_confirmation_maps) and not self.screens_candidates:
             raise ValueError("screen-only and candidate confirmation require fit blocks or multiple fit attempts")
+        if self.arena_on_positive_screen and (self.screen_only or not self.candidate_confirmation_maps):
+            raise ValueError("an arena after a positive screen requires candidate confirmation and arena evaluation")
         if not 2 <= self.minimum_paired_repeats <= self.hypotheses * self.rollout_repeats:
             raise ValueError("paired continuation budget cannot meet the label threshold")
         if not np.isfinite(self.rollout_temperature) or self.rollout_temperature <= 0:
@@ -90,27 +93,32 @@ class MCTSPolicyCurriculum:
         return self.policy_fit_blocks > 0 or self.policy_fit_attempts > 1
 
 
-def _reserve_maps(path, seed, evaluation_seed, settings, *, screen_candidates=False):
+def _reserve_map_schedules(path, requests):
     with closing(sqlite3.connect(path, timeout=30)) as database, database:
         database.execute("CREATE TABLE IF NOT EXISTS maps (seed INTEGER PRIMARY KEY, split TEXT NOT NULL)")
         database.execute("BEGIN IMMEDIATE")
         reserved = {seed for (seed,) in database.execute("SELECT seed FROM maps")}
         schedules = {}
-        requests = []
-        if not settings.replay_only:
-            requests.append(("mcts_policy_train", seed, settings.collection_maps))
-        if not settings.screen_only:
-            requests.append(("mcts_policy_arena", evaluation_seed, settings.arena_maps))
-        if screen_candidates:
-            requests.append(("mcts_policy_selection", evaluation_seed, settings.candidate_screen_maps))
-            if settings.candidate_confirmation_maps:
-                requests.append(("mcts_policy_confirmation", evaluation_seed, settings.candidate_confirmation_maps))
         for split, preferred, count in requests:
             start = _fresh_map_seed(preferred, 2 * count, reserved)
             maps = tuple(range(start, start + count))
             database.executemany("INSERT INTO maps VALUES (?, ?)", ((value, split) for value in maps))
             schedules[split] = maps
             reserved.update(maps)
+        return schedules
+
+
+def _reserve_maps(path, seed, evaluation_seed, settings, *, screen_candidates=False):
+    requests = []
+    if not settings.replay_only:
+        requests.append(("mcts_policy_train", seed, settings.collection_maps))
+    if not settings.screen_only and not settings.arena_on_positive_screen:
+        requests.append(("mcts_policy_arena", evaluation_seed, settings.arena_maps))
+    if screen_candidates:
+        requests.append(("mcts_policy_selection", evaluation_seed, settings.candidate_screen_maps))
+        if settings.candidate_confirmation_maps:
+            requests.append(("mcts_policy_confirmation", evaluation_seed, settings.candidate_confirmation_maps))
+    schedules = _reserve_map_schedules(path, requests)
     return (
         schedules.get("mcts_policy_train", ()),
         schedules.get("mcts_policy_selection", ()),
@@ -221,12 +229,25 @@ def _policy_arena(arms, maps, settings):
     }
 
 
+def _screen_belief_report(result):
+    checked = int(result.get("three_turn_checked_belief_roots", 0))
+    distinct = int(result.get("three_turn_two_distinct_belief_roots", 0))
+    return {
+        "checked_roots": checked,
+        "two_distinct_roots": distinct,
+        "two_distinct_fraction": distinct / checked if checked else None,
+        "skipped_pair_events": result.get("evaluation_skipped_pair_events", []),
+    }
+
+
 def _screen_policy_variants(variants, apply_head, incumbent, play, maps, report, *, phase, observe=None):
     """Rank variants on identical terminal pairs for one stage of selection."""
     minimum = max(2, ceil(0.75 * len(maps)))
-    incumbent_scores = _terminal_map_scores(*play(f"{phase} incumbent", True, maps))
+    incumbent_result, incumbent_games = play(f"{phase} incumbent", True, maps)
+    incumbent_scores = _terminal_map_scores(incumbent_result, incumbent_games)
     report.update(
         map_seeds=list(maps), minimum_common_maps=minimum, incumbent_terminal_maps=len(incumbent_scores), variants=[],
+        incumbent_belief=_screen_belief_report(incumbent_result),
     )
     if len(incumbent_scores) < minimum:
         report["reason"] = "insufficient_incumbent_screen_maps"
@@ -236,9 +257,13 @@ def _screen_policy_variants(variants, apply_head, incumbent, play, maps, report,
     try:
         for variant, snapshot, metrics in variants:
             apply_head(snapshot)
-            scores = _terminal_map_scores(*play(f"{phase} {variant['variant']}", True, maps))
+            result, games = play(f"{phase} {variant['variant']}", True, maps)
+            scores = _terminal_map_scores(result, games)
             common = incumbent_scores.keys() & scores.keys()
-            row = {**variant, "terminal_maps": len(common), "score": None, "gain": None}
+            row = {
+                **variant, "terminal_maps": len(common), "score": None, "gain": None,
+                "belief": _screen_belief_report(result),
+            }
             report["variants"].append(row)
             if len(common) >= minimum:
                 eligible.append((row, scores, snapshot, metrics))
@@ -364,7 +389,7 @@ def _select_policy_proposal(fit, fit_options, apply_head, incumbent, play, maps,
             report["reason"] = f"candidate_confirmation_{confirmation['reason']}"
             return None, {}, report
     selected, snapshot, metrics = ranked[0]
-    report.update(selected_variant=selected["variant"], reason="selected")
+    report.update(selected_variant=selected["variant"], selected_gain=selected["gain"], reason="selected")
     print(f"MCTS candidate selected | variant={selected['variant']} | score={selected['score']:.4f} | "
           f"gain={selected['gain']:+.4f}", flush=True)
     return snapshot, metrics, report
@@ -395,6 +420,8 @@ def run_mcts_policy_round(
         raise ValueError("a saved policy proposal requires replay-only mode")
     if proposal is not None and settings.screen_only:
         raise ValueError("screen-only mode requires fitting new candidates")
+    if proposal is not None and settings.arena_on_positive_screen:
+        raise ValueError("an arena after a positive screen requires fitting new candidates")
     if settings.replay_only and not seed_ledger.is_file():
         raise FileNotFoundError(f"replay-only mode requires the existing map ledger at {seed_ledger}")
     if proposal is not None:
@@ -454,10 +481,15 @@ def run_mcts_policy_round(
         report.update(collection=collection, replay_targets=len(replay), replay_maps=sorted(maps))
         if joint:
             report["replay_preferences"] = sum(row.comparison_index is not None for row in replay)
-            auxiliary = joint_aux_replay(seed_ledger, identity, auxiliary if valid else [], collection_maps)
+            # The collector filters terminal labels by completed pairs and
+            # retains failed training roots with belief supervision only.
+            auxiliary = joint_aux_replay(seed_ledger, identity, auxiliary, collection_maps)
             report["auxiliary_replay_targets"] = len(auxiliary)
             report["auxiliary_terminal_value_targets"] = sum(row.value_loss_weight > 0 for row in auxiliary)
             report["auxiliary_hidden_belief_targets"] = sum(bool(row.hidden_mask.any()) for row in auxiliary)
+            report["auxiliary_engine_action_constraint_targets"] = sum(
+                bool(getattr(row, "engine_action_constraint_priority", False)) for row in auxiliary
+            )
         print(f"native policy collection | new={len(examples)} | replay={len(replay)} | maps={len(maps)}", flush=True)
         if len(replay) < settings.minimum_positive_positions or len(maps) < 2:
             report["reason"] = "insufficient_verified_moves" if valid else "collection_invalid"
@@ -502,6 +534,18 @@ def run_mcts_policy_round(
         if settings.screen_only:
             report["reason"] = "candidate_screen_complete"
             return report
+        if settings.arena_on_positive_screen:
+            gain = report["candidate_selection"]["selected_gain"]
+            if gain <= 0.0:
+                report["reason"] = "candidate_confirmation_no_positive_gain"
+                print(f"MCTS policy arena skipped | confirmation_gain={gain:+.4f}", flush=True)
+                return report
+            arena_maps = _reserve_map_schedules(
+                seed_ledger, [("mcts_policy_arena", evaluation_seed, settings.arena_maps)],
+            )["mcts_policy_arena"]
+            report["arena_maps"] = list(arena_maps)
+            print(f"MCTS policy arena started | confirmation_gain={gain:+.4f} | maps={len(arena_maps)} | "
+                  f"games_per_variant={2 * len(arena_maps)}", flush=True)
         arms = {"old_raw": play("incumbent raw", False, arena_maps), "old_mcts": play("incumbent MCTS", True, arena_maps)}
         apply_head(head)
         arms["new_raw"] = play("fitted raw", False, arena_maps)

@@ -7,6 +7,7 @@ import torch
 
 from polybot.config import ModelConfig, TrainingConfig
 from polybot.models.policy_value_belief import PolicyValueBeliefNet
+from polybot.training import mcts_joint_fit
 from polybot.training.mcts_joint_fit import (
     fit_joint_mcts_heads,
     joint_mcts_head_state,
@@ -66,6 +67,8 @@ def test_joint_mcts_fit_updates_all_three_heads_in_one_step_and_restores_model(c
     assert proposal is not None
     assert report["updates"] == report["policy_updates"] == report["value_updates"] == report["belief_updates"] == 1
     assert report["terminal_value_examples"] == report["hidden_belief_examples"] == 1
+    assert report["engine_action_constraint_examples"] == report["engine_action_constraint_samples"] == 0
+    assert report["mean_engine_action_constraint_loss"] == 0.0
     assert report["paired_policy_examples"] == report["raw_preferred_policy_examples"] == int(comparison_index is not None)
     for role, prefix in (("policy", "shared_action_policy."), ("value", "value_head."), ("belief", "belief_")):
         assert np.isfinite(report[f"mean_{role}_loss"])
@@ -94,9 +97,58 @@ def test_joint_mcts_requires_a_terminal_target_to_fit():
     assert optimizer_state == {"untouched": True}
 
 
+def test_joint_mcts_reserves_engine_constraint_rows_and_uses_their_loss(monkeypatch):
+    model, target = _model_and_target()
+    value = _example(terminal=True, hidden=False)
+    regular = [_example(terminal=False, hidden=True) for _ in range(10)]
+    focus = [replace(
+        row, engine_action_constraint_priority=True, engine_action_constraint_tiles=row.hidden_mask.copy(),
+        engine_action_constraint_score=3.0,
+    ) for row in regular[:2]]
+    stack_examples = mcts_joint_fit.stack_examples
+
+    def check_batch(rows, device):
+        assert len(rows) == len({id(row) for row in rows}) == 4
+        assert any(row is value for row in rows)
+        assert sum(row.engine_action_constraint_priority for row in rows) == 2
+        return stack_examples(rows, device)
+
+    monkeypatch.setattr(mcts_joint_fit, "stack_examples", check_batch)
+    proposal, report = fit_joint_mcts_heads(
+        model, [target], [value, *regular, *focus],
+        TrainingConfig(map_size=3, engine_action_constraint_weight=1.0, engine_action_constraint_replay_fraction=0.5),
+        updates=2, batch_size=4, learning_rate=1e-3, seed=7,
+    )
+    assert proposal is not None
+    assert report["engine_action_constraint_examples"] == 2
+    assert report["engine_action_constraint_samples"] == 4
+    assert report["mean_engine_action_constraint_loss"] > 0
+    assert np.isfinite(report["mean_engine_action_constraint_loss"])
+
+
+def test_joint_mcts_zero_engine_constraint_weight_preserves_the_legacy_fit():
+    model, target = _model_and_target()
+    training = TrainingConfig(map_size=3, engine_action_constraint_weight=0.0)
+    examples = [_example(terminal=True, hidden=True) for _ in range(4)]
+    focused = replace(
+        examples[0], engine_action_constraint_priority=True,
+        engine_action_constraint_tiles=examples[0].hidden_mask.copy(), engine_action_constraint_score=4.0,
+    )
+    fit_options = dict(updates=2, batch_size=2, learning_rate=1e-3, seed=7)
+    legacy, _ = fit_joint_mcts_heads(model, [target], examples, training, **fit_options)
+    proposal, report = fit_joint_mcts_heads(model, [target], [focused, *examples[1:]], training, **fit_options)
+    assert proposal is not None and legacy is not None
+    torch.testing.assert_close(proposal, legacy, rtol=0, atol=0)
+    assert report["engine_action_constraint_examples"] == 1
+    assert report["engine_action_constraint_samples"] == report["mean_engine_action_constraint_loss"] == 0
+
+
 def test_joint_mcts_fit_resumes_adamw_without_mutating_previous_state():
     model, target = _model_and_target()
-    examples = [_example(terminal=True, hidden=True)]
+    example = _example(terminal=True, hidden=True)
+    examples = [replace(
+        example, engine_action_constraint_tiles=example.hidden_mask.copy(), engine_action_constraint_score=1.0,
+    )]
     training = TrainingConfig(map_size=3)
     first_optimizer = {}
     first_heads, _ = fit_joint_mcts_heads(
@@ -113,6 +165,7 @@ def test_joint_mcts_fit_resumes_adamw_without_mutating_previous_state():
         learning_rate=5e-4, optimizer_state=first_optimizer, optimizer_state_out=next_optimizer,
     )
     assert next_heads is not None and report["updates"] == 1
+    assert report["mean_engine_action_constraint_loss"] > 0
     assert first_optimizer["param_groups"][0]["lr"] == 1e-3
     assert next_optimizer["param_groups"][0]["lr"] == 5e-4
     assert first_optimizer["state"].keys() == next_optimizer["state"].keys()

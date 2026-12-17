@@ -11,7 +11,12 @@ from torch.nn import functional as F
 
 from ..config import TrainingConfig
 from ..data.polyenv_features import stack_examples
-from .optimisation import belief_entity_consistency_loss, belief_loss, bridge_constraint_loss
+from .optimisation import (
+    belief_entity_consistency_loss,
+    belief_loss,
+    bridge_constraint_loss,
+    engine_action_constraint_belief_loss,
+)
 from .replay_buffer import TrainingExample
 from .turn_plan_policy import TurnPlanPolicyTarget, anchored_policy_loss
 
@@ -51,7 +56,7 @@ def load_joint_mcts_head_state(model: torch.nn.Module, state: Mapping[str, torch
         tensor.copy_(state[name])
 
 
-def _auxiliary_loss(candidate, batch, training):
+def _auxiliary_loss(candidate, batch, training, *, use_engine_constraint):
     # Full-map tokens are targets for the belief loss. They never enter forward.
     output = candidate(
         batch["map_tokens"], batch["global_features"], batch["action_categorical"],
@@ -72,7 +77,12 @@ def _auxiliary_loss(candidate, batch, training):
         output.belief_logits[19], batch["map_tokens"], batch["full_map_target"], batch["hidden_mask"],
         batch["action_categorical"], batch["action_mask"], training.map_size,
     )
-    return value, belief, consistency, bridge
+    engine_constraint = belief.new_zeros(())
+    if use_engine_constraint:
+        engine_constraint = engine_action_constraint_belief_loss(
+            output.belief_logits, batch, presence_focal_gamma=training.belief_presence_focal_gamma,
+        )
+    return value, belief, consistency, bridge, engine_constraint
 
 
 def fit_joint_mcts_heads(
@@ -94,12 +104,24 @@ def fit_joint_mcts_heads(
     if (updates < 1 or batch_size < 1 or not np.isfinite(learning_rate) or learning_rate <= 0
             or not 0 <= anchor_weight < 1 or not all(np.isfinite(weight) and weight > 0 for weight in head_weights)):
         raise ValueError("joint MCTS fitting requires positive head losses, learning rate and batch budgets")
+    constraint_weight = training.engine_action_constraint_weight
+    constraint_fraction = training.engine_action_constraint_replay_fraction
+    if not np.isfinite(constraint_weight) or constraint_weight < 0 or not 0 <= constraint_fraction <= 1:
+        raise ValueError("joint MCTS fitting requires valid engine constraint weight and replay fraction")
     value_rows = [i for i, example in enumerate(auxiliary_examples) if example.value_loss_weight > 0]
     belief_rows = [i for i, example in enumerate(auxiliary_examples) if np.any(example.hidden_mask)]
+    constraint_mask = np.asarray([
+        row.engine_action_constraint_tiles is not None
+        and np.any(row.hidden_mask & row.engine_action_constraint_tiles)
+        for row in auxiliary_examples
+    ], dtype=bool)
+    constraint_rows = np.flatnonzero(constraint_mask)
+    constraint_quota = round(batch_size * constraint_fraction) if constraint_weight > 0 else 0
     paired = [example for example in policy_examples if example.comparison_index is not None]
     report = {
         "updates": 0, "policy_updates": 0, "value_updates": 0, "belief_updates": 0,
         "terminal_value_examples": len(value_rows), "hidden_belief_examples": len(belief_rows),
+        "engine_action_constraint_examples": len(constraint_rows), "engine_action_constraint_samples": 0,
         "verified_policy_examples": len(policy_examples),
         "paired_policy_examples": len(paired),
         "raw_preferred_policy_examples": sum(example.preference < 0.5 for example in paired),
@@ -134,17 +156,26 @@ def fit_joint_mcts_heads(
             # Give every step both kinds of auxiliary supervision. They can come
             # from separate observations when a terminal game has no fog left.
             required = np.unique((rng.choice(value_rows), rng.choice(belief_rows)))
+            if constraint_quota and constraint_rows.size:
+                focus = np.setdiff1d(constraint_rows, required, assume_unique=True)
+                requested = constraint_quota - int(constraint_mask[required].sum())
+                reserve = min(requested, batch_size - len(required), len(focus))
+                if reserve > 0:
+                    required = np.concatenate((required, rng.choice(focus, size=reserve, replace=False)))
             remaining = np.setdiff1d(all_aux, required, assume_unique=True)
             extra = rng.choice(remaining, size=min(max(0, batch_size - len(required)), len(remaining)), replace=False)
-            auxiliary_batch = stack_examples(
-                [auxiliary_examples[index] for index in np.concatenate((required, extra))], device,
-            )
+            auxiliary_indices = np.concatenate((required, extra))
+            constraint_samples = int(constraint_mask[auxiliary_indices].sum()) if constraint_weight > 0 else 0
+            auxiliary_batch = stack_examples([auxiliary_examples[index] for index in auxiliary_indices], device)
             optimizer.zero_grad(set_to_none=True)
             policy = anchored_policy_loss(candidate.shared_action_policy, policy_batch, device, anchor_weight)
-            value, belief, consistency, bridge = _auxiliary_loss(candidate, auxiliary_batch, training)
+            value, belief, consistency, bridge, engine_constraint = _auxiliary_loss(
+                candidate, auxiliary_batch, training, use_engine_constraint=constraint_samples > 0,
+            )
             total = (
                 training.policy_weight * policy + training.value_weight * value + training.belief_weight * belief
                 + training.belief_entity_consistency_weight * consistency + training.bridge_constraint_weight * bridge
+                + constraint_weight * engine_constraint
             )
             if not torch.isfinite(total):
                 return None, {**report, "reason": "nonfinite_joint_fit"}
@@ -153,14 +184,18 @@ def fit_joint_mcts_heads(
             if not torch.isfinite(norm):
                 return None, {**report, "reason": "nonfinite_joint_fit"}
             optimizer.step()
-            losses.append(torch.stack((total, policy, value, belief, consistency, bridge)).detach())
+            losses.append(torch.stack((total, policy, value, belief, consistency, bridge, engine_constraint)).detach())
+            report["engine_action_constraint_samples"] += constraint_samples
             completed = len(losses)
             report.update(updates=completed, policy_updates=completed, value_updates=completed, belief_updates=completed)
         proposal = joint_mcts_head_state(candidate)
         if any(not torch.isfinite(tensor).all() for tensor in proposal.values()):
             return None, {**report, "reason": "nonfinite_joint_fit"}
         metrics = torch.stack(losses).mean(dim=0).cpu().tolist()
-        names = ("loss", "policy_loss", "value_loss", "belief_loss", "belief_consistency_loss", "belief_bridge_loss")
+        names = (
+            "loss", "policy_loss", "value_loss", "belief_loss", "belief_consistency_loss", "belief_bridge_loss",
+            "engine_action_constraint_loss",
+        )
         report.update({f"mean_{name}": value for name, value in zip(names, metrics, strict=True)})
         if optimizer_state_out is not None:
             state = optimizer.state_dict()

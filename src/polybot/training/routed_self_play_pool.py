@@ -1326,24 +1326,24 @@ class RoutedPoolSearch:
         active: np.ndarray,
         actors: np.ndarray,
         request: Mapping[str, np.ndarray],
+        *,
+        reset: bool = True,
     ) -> None:
         """Turn PolyEnv action differences into fog-safe replay focus masks.
 
         PolyEnv only returns public action signatures.  The normal supervised
         belief target remains the sole source of map labels, while this method
         tells PolyBot which hidden source/target endpoints deserve the extra
-        loss.  It intentionally runs once for the original learned particles,
-        before acceptance retries erase the useful mismatch signal.
+        loss. Initial learned particles supply the signal before retries. A
+        training callback can also merge recovery diagnostics for this root.
         """
         maps = np.asarray(request["map_tokens"], dtype=np.int32)
-        self.last_engine_action_constraint_tiles = np.zeros(
-            maps.shape[:2], dtype=bool
-        )
-        self.last_engine_action_constraint_scores = np.zeros(
-            maps.shape[0], dtype=np.float32
-        )
+        if reset:
+            self.last_engine_action_constraint_tiles = np.zeros(maps.shape[:2], dtype=bool)
+            self.last_engine_action_constraint_scores = np.zeros(maps.shape[0], dtype=np.float32)
         if not self.collect_engine_action_constraints:
             return
+        tiles_before = 0 if reset else int(self.last_engine_action_constraint_tiles.sum())
         candidate_agents = np.asarray(request["agent_id"], dtype=np.int32) == 0
         tiles = maps.shape[1]
         self.counters.engine_action_constraint_queries += 1
@@ -1383,7 +1383,7 @@ class RoutedPoolSearch:
                 self.last_engine_action_constraint_tiles[env] = maps[env, :, 0] == 0
         self.counters.engine_action_constraint_tiles += int(
             self.last_engine_action_constraint_tiles.sum()
-        )
+        ) - tiles_before
 
     def _record_particle_diagnostics(
         self,
@@ -2320,7 +2320,9 @@ def evaluate_matches_pool(
 
     ``training_position_callback`` runs after move selection and may request
     the real map for supervised labels before the position is advanced.
-    The label provider is valid only during the callback.
+    With engine constraints enabled, its private packet also carries the
+    mismatch masks and scores, including failed roots before a fixed pair is
+    skipped. The label provider is valid only during the callback.
 
     ``turn_reply`` refines close decisions from model A's MCTS at turn starts.
     It uses the same accepted hypotheses and leaves the native visit counts alone.
@@ -2346,6 +2348,9 @@ def evaluate_matches_pool(
     if skip_failed_fixed_pairs and replace_failed_pairs:
         raise ValueError("skipping failed fixed pairs requires replace_failed_pairs=False")
     raw_only = not (model_a_uses_mcts or model_b_uses_mcts)
+    collect_training_constraints = (
+        training_position_callback is not None and training.engine_action_constraint_weight > 0.0
+    )
     if action_callback is not None and replace_failed_pairs:
         raise ValueError("action collection requires fixed pairs")
     if training_position_callback is not None and replace_failed_pairs:
@@ -2419,6 +2424,9 @@ def evaluate_matches_pool(
         "mcts_belief_recovery_cycles": float(belief_recovery_cycles),
         "mcts_prior_scale": float(prior_scale),
     }
+    if verified_turn_reply is not None:
+        totals["three_turn_checked_belief_roots"] = 0
+        totals["three_turn_two_distinct_belief_roots"] = 0
     if turn_reply is not None:
         totals["turn_reply_value_scale"] = turn_reply_value_scale
     if turn_plan is not None:
@@ -2476,6 +2484,7 @@ def evaluate_matches_pool(
                 zero_leaf_values=zero_leaf_values,
                 leaf_value_scale=leaf_value_scale,
                 opponent_leaf_value_scale=opponent_leaf_value_scale,
+                collect_engine_action_constraints=collect_training_constraints,
             )
             if belief_decision_callback is not None and search._native_actor_submit is None:
                 raise RuntimeError("belief decision collection requires actor-only PolyEnv from integrations/README.md")
@@ -2524,6 +2533,25 @@ def evaluate_matches_pool(
             opponent_capital_captures = np.zeros(count, dtype=np.int32)
             records: dict[int, Dict[str, Any]] = {}
             progress_counted = np.zeros(count, dtype=bool)
+
+            def capture_training_positions(rows, *, failed=False):
+                def read_training_targets() -> np.ndarray:
+                    state_ids = np.ascontiguousarray(request["state_id"], dtype=np.uint64)
+                    return np.asarray(search.pool.belief_targets_numpy(state_ids), dtype=np.int32)
+
+                packet = request
+                if collect_training_constraints:
+                    eligible = rows & mcts_mask & (agent_ids == 0)
+                    packet = {
+                        **request,
+                        "engine_action_constraint_tiles": search.last_engine_action_constraint_tiles & eligible[:, None],
+                        "engine_action_constraint_scores": np.where(
+                            eligible, search.last_engine_action_constraint_scores, 0.0,
+                        ),
+                        "engine_action_constraint_failed": eligible & failed,
+                    }
+                training_position_callback(indices, packet, rows, read_training_targets)
+
             while True:
                 terminal = np.asarray(request["terminated"], dtype=bool)
                 done |= terminal
@@ -2539,6 +2567,9 @@ def evaluate_matches_pool(
                 )
                 if verified_reply is not None:
                     mcts_mask &= verified_reply.search_mask(request, active)
+                if collect_training_constraints:
+                    search.last_engine_action_constraint_tiles.fill(False)
+                    search.last_engine_action_constraint_scores.fill(0.0)
                 raw_policy = raw_value = None
                 observe_worlds = reply is not None or verified_reply is not None or belief_decision_callback is not None
                 accepted_worlds = [] if observe_worlds else None
@@ -2571,8 +2602,18 @@ def evaluate_matches_pool(
                             ),
                         )
                         evaluation_position_recovery_cycles += len(recovery_failures)
+                        if collect_training_constraints and recovery_failures:
+                            search._capture_engine_action_constraints(
+                                [row for failure in recovery_failures for row in failure.diagnostics],
+                                mcts_mask, request["to_play"], request, reset=False,
+                            )
                 except BeliefRecoveryRequired as error:
                     evaluation_position_recovery_cycles += belief_recovery_cycles
+                    failed_candidate_rows = (
+                        mcts_mask & (agent_ids == 0) & np.isin(np.arange(count), error.env_ids)
+                    )
+                    if verified_reply is not None:
+                        totals["three_turn_checked_belief_roots"] += int(failed_candidate_rows.sum())
                     failed_rows = error.env_ids
                     if skip_failed_fixed_pairs:
                         failed_rows = [env for env in error.env_ids if 0 <= env < count and active[env]]
@@ -2592,6 +2633,13 @@ def evaluate_matches_pool(
                         "diagnostics": list(error.diagnostics)[:16],
                     }
                     if skip_failed_fixed_pairs:
+                        if collect_training_constraints and failed_candidate_rows.any():
+                            search._capture_engine_action_constraints(
+                                error.diagnostics, failed_candidate_rows, request["to_play"], request, reset=False,
+                            )
+                            failed_candidate_rows &= search.last_engine_action_constraint_tiles.any(axis=1)
+                            if failed_candidate_rows.any():
+                                capture_training_positions(failed_candidate_rows, failed=True)
                         failed_positions = [
                             {
                                 "env_id": int(row), "game_index": int(indices[row]),
@@ -2757,11 +2805,14 @@ def evaluate_matches_pool(
                         actions,
                     )
                 if training_position_callback is not None:
-                    def read_training_targets() -> np.ndarray:
-                        state_ids = np.ascontiguousarray(request["state_id"], dtype=np.uint64)
-                        return np.asarray(search.pool.belief_targets_numpy(state_ids), dtype=np.int32)
-
-                    training_position_callback(indices, request, active, read_training_targets)
+                    capture_training_positions(active)
+                if verified_reply is not None:
+                    candidate_search = mcts_mask & (agent_ids == 0)
+                    totals["three_turn_checked_belief_roots"] += int(candidate_search.sum())
+                    if accepted_worlds and accepted_worlds[-1].shape[1] >= 2:
+                        particles = accepted_worlds[-1][candidate_search]
+                        distinct = np.any(particles[:, 0] != particles[:, 1], axis=(1, 2))
+                        totals["three_turn_two_distinct_belief_roots"] += int(distinct.sum())
                 candidate_turns = active & (np.asarray(request["agent_id"]) == 0)
                 candidate_decisions[candidate_turns] += 1
                 totals["model_a_decisions"] += float(candidate_turns.sum())

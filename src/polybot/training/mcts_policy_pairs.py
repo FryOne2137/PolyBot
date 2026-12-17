@@ -152,7 +152,12 @@ class _AuxiliaryCollector:
     def __init__(self, training, seeds, capacity, game_offset):
         self.training = training
         self.capacity = capacity
+        self.seeds = tuple(map(int, seeds))
+        fraction = training.engine_action_constraint_replay_fraction if training.engine_action_constraint_weight > 0 else 0
+        self.focus_capacity = max(1, round(capacity * fraction)) if fraction > 0 else 0
         self.samples: list[dict[int, TrainingExample]] = [{} for _ in seeds]
+        self.focused: list[dict[int, TrainingExample]] = [{} for _ in seeds]
+        self.failures: dict[int, TrainingExample] = {}
         self.observed = Counter()
         self.games = {}
         self.rngs = [
@@ -161,39 +166,59 @@ class _AuxiliaryCollector:
         ]
 
     def capture(self, indices, request, active, read_targets):
+        constraint_tiles = request.get("engine_action_constraint_tiles")
+        constraint_scores = request.get("engine_action_constraint_scores")
+        failures = request.get("engine_action_constraint_failed")
         selected = []
         for row in np.flatnonzero(active):
             index = int(indices[row])
-            self.observed[index] += 1
-            seen = self.observed[index]
-            slot = seen - 1 if seen <= self.capacity else int(self.rngs[index].integers(seen))
-            if slot < self.capacity:
-                selected.append((int(row), index, slot))
+            constrained = constraint_tiles is not None and bool(constraint_tiles[row].any())
+            if failures is not None and failures[row]:
+                if constrained:
+                    selected.append((int(row), index, self.failures, index))
+                continue
+            focused = constrained and self.focus_capacity > 0
+            capacity = self.focus_capacity if focused else self.capacity
+            reservoir = self.focused[index] if focused else self.samples[index]
+            key = (index, focused)
+            self.observed[key] += 1
+            seen = self.observed[key]
+            slot = seen - 1 if seen <= capacity else int(self.rngs[index].integers(seen))
+            if slot < capacity:
+                selected.append((int(row), index, reservoir, slot))
         if not selected:
             return
-        rows = [row for row, _, _ in selected]
+        rows = [row for row, _, _, _ in selected]
         public = {field: values[rows] for field, values in request.items()}
         full_maps = read_targets()[rows]
         # These examples supervise only the auxiliary heads. The policy
         # trainer receives its separate targets from verified search moves.
         neutral = {"policy": np.zeros_like(public["action_mask"], dtype=np.float32)}
-        examples = _root_examples(public, neutral, self.training, full_maps)
-        for (_, index, slot), example in zip(selected, examples, strict=True):
-            self.samples[index][slot] = example
+        examples = _root_examples(
+            public, neutral, self.training, full_maps,
+            engine_action_constraint_tiles=None if constraint_tiles is None else constraint_tiles[rows],
+            engine_action_constraint_scores=None if constraint_scores is None else constraint_scores[rows],
+        )
+        for (_, index, reservoir, slot), example in zip(selected, examples, strict=True):
+            example.map_seed = self.seeds[index]
+            example.policy_loss_weight = example.value_loss_weight = 0.0
+            reservoir[slot] = example
 
     def finish_game(self, game):
         self.games[int(game["game_index"])] = game
 
     def retained_examples(self, evaluated):
-        examples = []
+        # A failed search is still a valid supervised belief position from a
+        # training map, even though its pair contributes no game outcome.
+        examples = list(self.failures.values())
         for index, game in sorted(self.games.items()):
             seed = int(game["map_seed"])
             if seed not in evaluated:
                 continue
             terminal = not bool(game["truncated"])
-            for example in self.samples[index].values():
-                example.map_seed = seed
-                example.policy_loss_weight = 0.0
+            focused = list(self.focused[index].values())
+            regular = list(self.samples[index].values())[:self.capacity - len(focused)]
+            for example in (*focused, *regular):
                 example.value_loss_weight = float(terminal)
                 if terminal:
                     example.value_target = _outcome(int(game["winner_player"]), example.player_id)
@@ -206,6 +231,7 @@ def _auxiliary_counts(examples):
         "positions": len(examples),
         "terminal_positions": sum(row.value_loss_weight > 0 for row in examples),
         "belief_positions": sum(bool(row.hidden_mask.any()) for row in examples),
+        "engine_action_constraint_positions": sum(row.engine_action_constraint_priority for row in examples),
     }
 
 
@@ -304,6 +330,8 @@ def collect_mcts_policy_pairs(
         raise ValueError("MCTS policy collection requires at least two slots and nonnegative history")
     if auxiliary_out is not None and auxiliary_positions_per_game < 1:
         raise ValueError("MCTS auxiliary collection requires a positive per-game capacity")
+    if auxiliary_out is not None and not 0 <= training.engine_action_constraint_replay_fraction <= 1:
+        raise ValueError("engine action constraint replay fraction must be between zero and one")
     options.update(
         replace_failed_pairs=False, skip_failed_fixed_pairs=True,
         model_a_uses_mcts=True, model_b_uses_mcts=False,

@@ -59,7 +59,7 @@ def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(
         if accepted:
             if attempts > 1:
                 report["candidate_selection"] = {
-                    "selected_variant": "fit_001_value", "variants": [{"name": "fit_001_value"}],
+                    "selected_variant": "fit_001_value", "selected_gain": 0.1, "variants": [{"name": "fit_001_value"}],
                 }
             report["policy_arena"] = {
                 "valid": True, "terminal_maps": [11, 12], "failed_comparisons": [],
@@ -91,6 +91,7 @@ def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(
     assert report["incumbent"] == str(calls[1][2])
     if attempts > 1:
         assert report["rounds"][1]["selected_variant"] == "fit_001_value"
+        assert report["rounds"][1]["selected_gain"] == 0.1
         assert report["rounds"][1]["candidate_variants"] == 1
     output = capsys.readouterr().out
     assert ("MCTS policy arena | maps=2/2 | required=2 | old_raw=0.2500 | old_mcts=0.5000 | new_raw=0.5000 | "
@@ -100,11 +101,12 @@ def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(
         assert report["verified_turn_reply"]["max_next_turn_actions"] == 40
 
 
-@pytest.mark.parametrize(("evaluate_saved", "screen_only", "blocks"), [
-    (False, False, 0), (True, False, 0), (False, True, 0), (False, True, 10),
+@pytest.mark.parametrize(("evaluate_saved", "screen_only", "blocks", "positive_screen"), [
+    (False, False, 0, False), (True, False, 0, False), (False, True, 0, False), (False, True, 10, False),
+    (False, False, 10, True),
 ])
 def test_native_policy_cli_reports_proposal_and_keeps_replay_move_limit(
-    tmp_path, monkeypatch, capsys, evaluate_saved, screen_only, blocks,
+    tmp_path, monkeypatch, capsys, evaluate_saved, screen_only, blocks, positive_screen,
 ):
     scripts = Path(__file__).resolve().parents[1] / "scripts"
     monkeypatch.syspath_prepend(str(scripts))
@@ -124,12 +126,16 @@ def test_native_policy_cli_reports_proposal_and_keeps_replay_move_limit(
         if blocks:
             assert settings.policy_updates == 8
         assert settings.screen_only is screen_only
+        assert settings.arena_on_positive_screen is positive_screen
+        if positive_screen:
+            assert (settings.arena_maps, settings.minimum_arena_maps) == (50, 45)
         assert settings.candidate_screen_finalists == (2 if screen_only else 3)
-        assert settings.candidate_confirmation_maps == (8 if screen_only else 0)
+        assert settings.candidate_confirmation_maps == (8 if screen_only or positive_screen else 0)
         assert training.max_moves == replay_identity["max_moves"] == 1600
         assert "replay_only" not in replay_identity and "arena_max_moves" not in replay_identity
         assert not {
             "screen_only", "candidate_screen_finalists", "candidate_confirmation_maps", "policy_fit_blocks",
+            "arena_on_positive_screen",
         } & replay_identity.keys()
         if evaluate_saved:
             proposal = kwargs["proposal"]
@@ -145,6 +151,10 @@ def test_native_policy_cli_reports_proposal_and_keeps_replay_move_limit(
 
     monkeypatch.setattr(script, "run_mcts_policy_round", run_round)
     screen_args = ("--screen-only", "--candidate-screen-finalists", "2", "--candidate-confirmation-maps", "8")
+    positive_args = (
+        "--arena-on-positive-screen", "--candidate-confirmation-maps", "8", "--arena-maps", "50",
+        "--minimum-arena-maps", "45",
+    )
     block_args = ("--policy-fit-blocks", str(blocks), "--policy-updates", "8") if blocks else ()
     script.main([
         "--model-in", "incumbent.pt", "--opponent", "opponent.pt", "--device", "cpu",
@@ -153,6 +163,7 @@ def test_native_policy_cli_reports_proposal_and_keeps_replay_move_limit(
         "--arena-max-moves", "2200",
         *(("--proposal-in", str(saved_proposal)) if evaluate_saved else ("--replay-only",)),
         *(screen_args if screen_only else ()),
+        *(positive_args if positive_screen else ()),
         *block_args,
     ])
 
@@ -196,6 +207,37 @@ def test_native_policy_cli_rejects_screen_only_with_saved_proposal(monkeypatch, 
         ])
     assert error.value.code == 2
     assert "--screen-only and --proposal-in are mutually exclusive" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("conflict", [("--screen-only",), ("--proposal-in", "saved.pt")])
+def test_native_policy_cli_rejects_incompatible_positive_screen_arena_options(monkeypatch, capsys, conflict):
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    import train_mcts_policy as script
+
+    with pytest.raises(SystemExit) as error:
+        script._arguments([
+            "--model-in", "incumbent.pt", "--opponent", "opponent.pt",
+            "--checkpoint-dir", "models", "--replay-dir", "replay",
+            "--evaluation-seed", "201", "--arena-on-positive-screen", *conflict,
+        ])
+    assert error.value.code == 2
+    assert "--arena-on-positive-screen is mutually exclusive" in capsys.readouterr().err
+
+
+def test_native_policy_cli_requires_confirmation_for_positive_screen_arena(monkeypatch, capsys):
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    import train_mcts_policy as script
+
+    with pytest.raises(SystemExit) as error:
+        script.main([
+            "--model-in", "incumbent.pt", "--opponent", "opponent.pt",
+            "--checkpoint-dir", "models", "--replay-dir", "replay",
+            "--evaluation-seed", "201", "--three-turn", "--arena-on-positive-screen",
+        ])
+    assert error.value.code == 2
+    assert "requires candidate confirmation" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(("flags", "message"), [

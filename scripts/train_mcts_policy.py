@@ -44,6 +44,10 @@ def _arguments(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argpars
     parser.add_argument("--replay-only", action="store_true", help="Fit from saved replay without collecting new games")
     parser.add_argument("--proposal-in", type=Path, help="Run the held-out arena for a saved proposal without fitting it")
     parser.add_argument("--screen-only", action="store_true", help="Select and save a proposal after candidate screening")
+    parser.add_argument(
+        "--arena-on-positive-screen", action="store_true",
+        help="Run the arena on fresh maps only if the confirmation-screen winner scores above the incumbent",
+    )
     parser.add_argument("--collection-maps", type=int, default=defaults.collection_maps)
     parser.add_argument("--arena-maps", type=int, default=defaults.arena_maps)
     parser.add_argument("--minimum-arena-maps", type=int, default=defaults.minimum_arena_maps)
@@ -112,6 +116,8 @@ def _arguments(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argpars
     )
     three_turn.add_argument("--three-turn-min-gain", type=float, default=0.05)
     args = parser.parse_args(argv)
+    if args.arena_on_positive_screen and (args.screen_only or args.proposal_in is not None):
+        parser.error("--arena-on-positive-screen is mutually exclusive with --screen-only and --proposal-in")
     if args.policy_fit_blocks:
         if args.policy_fit_blocks < 2 or not args.three_turn:
             parser.error("--policy-fit-blocks requires --three-turn and at least two blocks")
@@ -198,6 +204,7 @@ def main(argv: list[str] | None = None) -> None:
             candidate_screen_maps=args.candidate_screen_maps,
             screen_only=args.screen_only, candidate_screen_finalists=args.candidate_screen_finalists,
             candidate_confirmation_maps=args.candidate_confirmation_maps,
+            arena_on_positive_screen=args.arena_on_positive_screen,
         )
         mcts = MCTSConfig(
             simulations=args.simulations, particles=args.particles, temperature=0.0, root_dirichlet_epsilon=0.0,
@@ -289,7 +296,9 @@ def main(argv: list[str] | None = None) -> None:
             print(f"MCTS joint fit | policy={fit.get('policy_updates', 0)} | "
                   f"value={fit.get('value_updates', 0)} | belief={fit.get('belief_updates', 0)} | "
                   f"terminal labels={report.get('auxiliary_terminal_value_targets', 0)} | "
-                  f"hidden-map labels={report.get('auxiliary_hidden_belief_targets', 0)}", flush=True)
+                  f"hidden-map labels={report.get('auxiliary_hidden_belief_targets', 0)} | "
+                  f"engine labels={report.get('auxiliary_engine_action_constraint_targets', 0)} | "
+                  f"engine samples={fit.get('engine_action_constraint_samples', 0)}", flush=True)
         if "policy_arena" in report:
             _log_arena(report["policy_arena"])
         summary = {
@@ -303,6 +312,7 @@ def main(argv: list[str] | None = None) -> None:
         selection = report.get("candidate_selection")
         if selection is not None:
             summary["selected_variant"] = selection["selected_variant"]
+            summary["selected_gain"] = selection.get("selected_gain")
             summary["candidate_variants"] = len(selection["variants"])
         results.append(summary)
         run.event("mcts_policy_round", **summary)

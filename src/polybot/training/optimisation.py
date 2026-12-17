@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, Iterable
+from typing import Dict, Iterable, Mapping
 
 import torch
 from torch import nn
@@ -551,6 +551,24 @@ def belief_loss(
     return torch.stack(feature_losses).mean()
 
 
+def engine_action_constraint_belief_loss(
+    belief_logits: Iterable[torch.Tensor],
+    batch: Mapping[str, torch.Tensor],
+    *,
+    presence_focal_gamma: float,
+) -> torch.Tensor:
+    """Supervise hidden tiles implicated by disagreement with the public actions."""
+    # PolyEnv supplies only the focus mask. Hidden ground truth remains the
+    # target and the loss is differentiated against the belief logits here.
+    return belief_loss(
+        belief_logits,
+        batch["full_map_target"],
+        batch["hidden_mask"] & batch["engine_action_constraint_mask"],
+        example_weights=1.0 + batch["engine_action_constraint_score"].clamp(0.0, 4.0),
+        presence_focal_gamma=presence_focal_gamma,
+    )
+
+
 def belief_entity_consistency_loss(
     belief_logits: Iterable[torch.Tensor],
     hidden_mask: torch.Tensor,
@@ -683,18 +701,8 @@ def train_batch(
         config.legal_action_belief_weight,
         presence_focal_gamma=config.belief_presence_focal_gamma,
     )
-    # PolyEnv has already compared the detached sampled particle with the
-    # real public action set.  Its mismatch endpoints are only a *focus mask*;
-    # ground-truth map labels remain the target and all gradients stay here in
-    # PolyBot.  This avoids guessing why an action is absent in Polytopia.
-    engine_constraint = belief_loss(
-        output.belief_logits,
-        batch["full_map_target"],
-        batch["hidden_mask"] & batch["engine_action_constraint_mask"],
-        example_weights=(
-            1.0 + batch["engine_action_constraint_score"].clamp(0.0, 4.0)
-        ),
-        presence_focal_gamma=config.belief_presence_focal_gamma,
+    engine_constraint = engine_action_constraint_belief_loss(
+        output.belief_logits, batch, presence_focal_gamma=config.belief_presence_focal_gamma,
     )
     entity_consistency = belief_entity_consistency_loss(
         output.belief_logits, batch["hidden_mask"]

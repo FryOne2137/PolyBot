@@ -217,7 +217,9 @@ def test_joint_collection_keeps_true_results_per_observer_and_masks_truncation(m
     assert not examples
     assert truth_reads == 2
     assert report["valid"]
-    assert report["auxiliary"] == {"positions": 4, "terminal_positions": 2, "belief_positions": 4}
+    assert report["auxiliary"] == {
+        "positions": 4, "terminal_positions": 2, "belief_positions": 4, "engine_action_constraint_positions": 0,
+    }
     assert [(row.map_seed, row.player_id, row.value_target, row.value_loss_weight) for row in auxiliary] == [
         (92, 0, -1.0, 1.0), (92, 1, 1.0, 1.0),
         (92, 0, 0.0, 0.0), (92, 1, 0.0, 0.0),
@@ -227,6 +229,61 @@ def test_joint_collection_keeps_true_results_per_observer_and_masks_truncation(m
         assert row.map_tokens[1, 19] == 0 and row.full_map_target[1, 19] == 2 and row.hidden_mask[1]
         assert row.action_history[0, 2] == row.player_id + 5
         assert len(row.action_categorical) == 1
+
+
+def test_joint_collection_keeps_hard_training_roots_even_if_belief_rejects_the_pair(monkeypatch):
+    models = torch.nn.Linear(4, 1), torch.nn.Linear(4, 1)
+    training = TrainingConfig(engine_action_constraint_replay_fraction=0.5)
+    settings = SimpleNamespace(positions_per_game=1, hypotheses=1, rollout_repeats=3, rollout_max_actions=20,
+                               rollout_temperature=0.5, minimum_paired_repeats=3)
+    observed = np.zeros((4, 121, 24), dtype=np.int32)
+    observed[:, 0, 0] = 1
+    target = observed.copy()
+    target[:, 3, 19] = 4
+    request = {
+        "map_tokens": observed, "state": np.zeros((4, 9), dtype=np.int32),
+        "to_play": np.array([0, 1, 0, 1]), "action_features": np.zeros((4, 2, 17), dtype=np.int32),
+        "action_mask": np.array([[True, False]] * 4),
+    }
+    tiles = np.zeros_like(observed[..., 0], dtype=bool)
+    tiles[[0, 2], 3] = True
+    packet = {
+        **request, "engine_action_constraint_tiles": tiles,
+        "engine_action_constraint_scores": np.array([4.0, 0.0, 2.0, 0.0]),
+    }
+
+    def play(*args, **kwargs):
+        capture = kwargs["training_position_callback"]
+        rows = np.arange(4)
+        capture(rows, packet, np.array([False, False, True, False]), lambda: target)
+        for _ in range(24):
+            capture(rows, request, np.ones(4, dtype=bool), lambda: target)
+        capture(
+            rows, {**packet, "engine_action_constraint_failed": np.array([True, True, False, False])},
+            np.array([True, True, False, False]), lambda: target,
+        )
+        for index in (2, 3):
+            kwargs["game_callback"]({"game_index": index, "map_seed": 92, "winner_player": 1, "truncated": False})
+        return {"valid": False, "partial_evaluation": True, "completed_games": 2, "evaluated_map_seeds": [92]}
+
+    monkeypatch.setattr(policy, "evaluate_matches_pool", play)
+    auxiliary = []
+    examples, report = policy.collect_mcts_policy_pairs(
+        *models, training, MCTSConfig(), [91, 92], settings=settings, pool_options={"max_envs": 4},
+        auxiliary_out=auxiliary, auxiliary_positions_per_game=2,
+    )
+    assert not examples
+    assert report["auxiliary"] == {
+        "positions": 5, "terminal_positions": 4, "belief_positions": 5, "engine_action_constraint_positions": 2,
+    }
+    skipped, = [row for row in auxiliary if row.map_seed == 91]
+    focused, = [row for row in auxiliary if row.map_seed == 92 and row.engine_action_constraint_priority]
+    assert skipped.value_loss_weight == skipped.policy_loss_weight == 0
+    assert focused.value_loss_weight == 1 and focused.policy_loss_weight == 0
+    for row, score in ((skipped, 4.0), (focused, 2.0)):
+        assert row.engine_action_constraint_priority and row.engine_action_constraint_score == score
+        assert np.flatnonzero(row.engine_action_constraint_tiles).tolist() == [3]
+        assert row.map_tokens[3, 19] == 0 and row.full_map_target[3, 19] == 4
 
 
 def test_joint_collection_reads_native_targets_during_masked_search(monkeypatch):
@@ -281,7 +338,9 @@ def test_joint_collection_reads_native_targets_during_masked_search(monkeypatch)
         auxiliary_out=auxiliary, auxiliary_positions_per_game=2,
     )
     assert report["valid"] and any(truth_with_active_forest)
-    assert report["auxiliary"] == {"positions": 4, "terminal_positions": 0, "belief_positions": 4}
+    assert report["auxiliary"] == {
+        "positions": 4, "terminal_positions": 0, "belief_positions": 4, "engine_action_constraint_positions": 0,
+    }
     assert all(row.map_seed == 2110038415 and row.value_loss_weight == 0 for row in auxiliary)
 
 

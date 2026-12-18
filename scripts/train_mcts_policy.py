@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict, replace
+from math import isfinite
 from pathlib import Path
 from uuid import uuid4
 
@@ -55,6 +56,10 @@ def _arguments(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argpars
     parser.add_argument("--positions-per-game", type=int, default=defaults.positions_per_game)
     parser.add_argument("--hypotheses", type=int, default=defaults.hypotheses, help="Belief worlds per verified decision")
     parser.add_argument("--rollout-repeats", type=int, default=defaults.rollout_repeats)
+    parser.add_argument("--rollout-max-repeats", type=int, default=defaults.rollout_max_repeats,
+                        help="With --three-turn, extend selected paired continuations to this repeat cap")
+    parser.add_argument("--rollout-tie-extension-fraction", type=float, default=defaults.rollout_tie_extension_fraction,
+                        help="Fraction of initially tied pairs eligible for additional paired continuations")
     parser.add_argument("--rollout-temperature", type=float, default=defaults.rollout_temperature)
     parser.add_argument("--rollout-max-actions", type=int, default=defaults.rollout_max_actions)
     parser.add_argument("--rollout-batch-size", type=int, default=defaults.rollout_batch_size,
@@ -140,6 +145,13 @@ def _arguments(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argpars
         args.particles = 2 if args.three_turn else 4
     if args.three_turn and (args.simulations, args.particles, args.hypotheses) != (64, 2, 2):
         parser.error("--three-turn requires --simulations 64, --particles 2 and --hypotheses 2")
+    if args.rollout_max_repeats is not None:
+        if args.rollout_max_repeats < args.rollout_repeats:
+            parser.error("--rollout-max-repeats must be at least --rollout-repeats")
+        if args.rollout_max_repeats > args.rollout_repeats and not args.three_turn:
+            parser.error("--rollout-max-repeats above --rollout-repeats requires --three-turn")
+    if not isfinite(args.rollout_tie_extension_fraction) or not 0 <= args.rollout_tie_extension_fraction <= 1:
+        parser.error("--rollout-tie-extension-fraction must be finite and between zero and one")
     if (args.rounds < 1 or args.num_envs < 2 or args.simulations < 2 or args.belief_retries < 0
             or args.search_top_actions < 0 or not 0 <= args.visible_action_history <= 1024
             or min(args.num_threads, args.max_moves, args.particles, args.max_pending_leaves,
@@ -173,6 +185,18 @@ def _log_three_turn_collection(collection):
     if "verified_per_hour" in collection:
         print(f"MCTS preferences | raw={collection['raw_preferred']} | mcts={collection['mcts_preferred']} | "
               f"verified/hour={collection['verified_per_hour']:.1f}", flush=True)
+    adaptive = collection.get("adaptive_rollouts", {})
+    if adaptive.get("enabled"):
+        print(f"MCTS adaptive rollouts | repeats={adaptive['initial_repeats']}->{adaptive['max_repeats']} | "
+              f"extended={adaptive['extended_pairs']} | informative={adaptive['informative_pairs_extended']} | "
+              f"incomplete={adaptive['incomplete_pairs_extended']} | tied={adaptive['tied_pairs_extended']} | "
+              f"verified={adaptive['initial_targets']}->{adaptive['verified_targets']} | "
+              f"rescued={adaptive['rescued_targets']} | dropped={adaptive['dropped_targets']} | "
+              f"reversed={adaptive['reversed_targets']}", flush=True)
+    weights = collection.get("preference_weights") or {}
+    if weights.get("mean") is not None:
+        print(f"MCTS preference confidence | mean={weights['mean']:.4f} | median={weights['median']:.4f} | "
+              f"min={weights['min']:.4f} | max={weights['max']:.4f}", flush=True)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -195,6 +219,8 @@ def main(argv: list[str] | None = None) -> None:
             hypotheses=args.hypotheses, rollout_repeats=args.rollout_repeats,
             rollout_temperature=args.rollout_temperature, rollout_max_actions=args.rollout_max_actions,
             rollout_batch_size=args.rollout_batch_size,
+            rollout_max_repeats=args.rollout_max_repeats,
+            rollout_tie_extension_fraction=args.rollout_tie_extension_fraction,
             minimum_paired_repeats=args.minimum_paired_repeats,
             minimum_positive_positions=args.minimum_positive_positions, policy_updates=args.policy_updates,
             policy_learning_rate=args.policy_learning_rate, policy_anchor_weight=args.policy_anchor_weight,

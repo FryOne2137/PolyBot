@@ -235,7 +235,7 @@ def _auxiliary_counts(examples):
     }
 
 
-def _preference_label(pair, gains_by_hypothesis, wins, losses, repeats):
+def _preference_label(pair, gains_by_hypothesis, wins, losses, repeats, *, minimum_vote_margin=1):
     # Give each world equal weight even if more continuations reach the end
     # in one world. Opposite preferences across worlds veto the label.
     by_world = np.asarray([np.mean(group) for group in gains_by_hypothesis])
@@ -243,7 +243,7 @@ def _preference_label(pair, gains_by_hypothesis, wins, losses, repeats):
         return None, "conflicting_hypotheses"
     gain = float(by_world.mean())
     vote_margin = wins - losses
-    if max(wins, losses) < 2 or gain * vote_margin <= 0:
+    if max(wins, losses) < 2 or abs(vote_margin) < minimum_vote_margin or gain * vote_margin <= 0:
         return None, "branch_advantage_unconfirmed"
     # Keep the direction as a hard label. Confidence stays separate so a
     # noisy win never teaches the policy to raise the losing move's score.
@@ -253,15 +253,19 @@ def _preference_label(pair, gains_by_hypothesis, wins, losses, repeats):
     ), ("search_advantage_confirmed" if gain > 0 else "raw_advantage_confirmed")
 
 
-def _paired_results(pairs, outcomes, repeats, minimum_paired_repeats, *, learn_preferences=False):
+def _paired_results(
+    pairs, outcomes, repeats, minimum_paired_repeats, *, learn_preferences=False,
+    repeat_budgets=None, minimum_per_hypothesis=1, minimum_vote_margin=1,
+):
     examples, report = [], []
     for pair in pairs:
+        pair_repeats = repeats if repeat_budgets is None else repeat_budgets.get(pair.key, repeats)
         gains_by_hypothesis, outcomes_by_hypothesis = [], []
         for particle in range(len(pair.hypotheses)):
             key = (*pair.key, particle)
             scores = [
                 [outcomes.get((key, branch, repeat)) for branch in range(2)]
-                for repeat in range(repeats)
+                for repeat in range(pair_repeats)
             ]
             gains = [search - raw for raw, search in scores if raw is not None and search is not None]
             gains_by_hypothesis.append(gains)
@@ -270,10 +274,14 @@ def _paired_results(pairs, outcomes, repeats, minimum_paired_repeats, *, learn_p
         wins = sum(gain > 0 for gain in gains)
         losses = sum(gain < 0 for gain in gains)
         target = None
-        if len(gains) < minimum_paired_repeats or not all(gains_by_hypothesis):
+        if (len(gains) < minimum_paired_repeats
+                or any(len(group) < minimum_per_hypothesis for group in gains_by_hypothesis)):
             reason = "insufficient_complete_rollouts"
         elif learn_preferences:
-            target, reason = _preference_label(pair, gains_by_hypothesis, wins, losses, repeats)
+            target, reason = _preference_label(
+                pair, gains_by_hypothesis, wins, losses, pair_repeats,
+                minimum_vote_margin=minimum_vote_margin,
+            )
         elif wins < 2 or wins <= losses or sum(gains) <= 0 or any(sum(group) < 0 for group in gains_by_hypothesis):
             reason = "search_advantage_unconfirmed"
         else:
@@ -285,12 +293,48 @@ def _paired_results(pairs, outcomes, repeats, minimum_paired_repeats, *, learn_p
             "map_seed": pair.key[0], "game_index": pair.key[1], "seat": pair.key[2], "move": pair.key[3],
             "raw_action_id": pair.raw_action, "mcts_action_id": pair.search_action,
             "terminal_scores_by_hypothesis": outcomes_by_hypothesis,
+            "planned_repeats_per_hypothesis": pair_repeats,
+            "completed_repeats_by_hypothesis": [len(group) for group in gains_by_hypothesis],
             "completed_repeats": len(gains), "mcts_better_repeats": wins, "raw_better_repeats": losses,
             "mean_wdl_gain": float(np.mean(gains)) if gains else None, "reason": reason,
             **({"preference": target.preference, "preference_weight": target.preference_weight}
                if learn_preferences and target is not None else {}),
         })
     return examples, report
+
+
+def _continuation_jobs(pairs, outcomes, first_repeat, stop_repeat):
+    jobs = []
+    for pair in pairs:
+        for particle, branches in enumerate(pair.hypotheses):
+            # Each world has independent streams. Both moves in a world use
+            # the same repeat's seed, including across extension batches.
+            key = (*pair.key, particle)
+            for repeat in range(first_repeat, stop_repeat):
+                for branch, leaf in enumerate(branches):
+                    if leaf.terminal is None:
+                        jobs.append((key, branch, repeat, leaf))
+                    else:
+                        outcomes[key, branch, repeat] = leaf.terminal
+    return jobs
+
+
+def _extension_pairs(pairs, initial_labels, repeats, tie_fraction, seed):
+    """Spend extra repeats on evidence in either direction and a sample of ties."""
+    extended, counts = [], Counter()
+    for pair, row in zip(pairs, initial_labels, strict=True):
+        if row["completed_repeats"] < len(pair.hypotheses) * repeats:
+            category = "incomplete"
+        elif row["mcts_better_repeats"] or row["raw_better_repeats"]:
+            category = "informative"
+        else:
+            stream = random_stream_seed(seed, *pair.key, 0x455854)
+            if np.random.default_rng(stream).random() >= tie_fraction:
+                continue
+            category = "tied"
+        extended.append(pair)
+        counts[category] += 1
+    return extended, counts
 
 
 def collect_mcts_policy_pairs(
@@ -320,6 +364,15 @@ def collect_mcts_policy_pairs(
     three_turn = options.get("verified_turn_reply") is not None
     if three_turn and settings.hypotheses != 2:
         raise ValueError("verified three-turn policy labels require both search hypotheses")
+    max_repeats = getattr(settings, "rollout_max_repeats", None)
+    if max_repeats is None:
+        max_repeats = settings.rollout_repeats
+    tie_fraction = getattr(settings, "rollout_tie_extension_fraction", 0.25)
+    if max_repeats < settings.rollout_repeats or not 0 <= tie_fraction <= 1:
+        raise ValueError("invalid adaptive rollout budget")
+    adaptive = max_repeats > settings.rollout_repeats
+    if adaptive and not three_turn:
+        raise ValueError("adaptive policy rollouts require verified three-turn search")
     num_envs = options.pop("num_envs", 8)
     num_envs = int(options.setdefault("max_envs", num_envs))
     rollout_batch_size = getattr(settings, "rollout_batch_size", None)
@@ -342,7 +395,13 @@ def collect_mcts_policy_pairs(
     pairs, chunks, counts = [], [], Counter()
     auxiliary_rows = []
     chunk_size = num_envs - num_envs % 2
-    rollout_seconds = 0.0
+    rollout_options = dict(
+        seed=training.seed, history=history, temperature=settings.rollout_temperature,
+        max_actions=settings.rollout_max_actions,
+        batch_size=rollout_batch_size if rollout_batch_size is not None else num_envs,
+        match_max_moves=training.max_moves, refill=rollout_batch_size is not None,
+    )
+    extended, extension_counts = [], Counter()
     modes = candidate.training, opponent.training
     try:
         candidate.eval()
@@ -402,37 +461,51 @@ def collect_mcts_policy_pairs(
                 counts.update(collector.counts)
                 pairs.extend(retained)
                 counts["discarded_pairs"] += len(captured) - len(retained)
-            outcomes, jobs = {}, []
-            for pair in pairs:
-                for particle, branches in enumerate(pair.hypotheses):
-                    # The particle index gives independent paired RNG streams
-                    # and makes _rollout_values validate the first replay of
-                    # every branch, including hypotheses after the first.
-                    key = (*pair.key, particle)
-                    for repeat in range(settings.rollout_repeats):
-                        for branch, leaf in enumerate(branches):
-                            if leaf.terminal is None:
-                                jobs.append((key, branch, repeat, leaf))
-                            else:
-                                outcomes[key, branch, repeat] = leaf.terminal
+            outcomes = {}
+            jobs = _continuation_jobs(pairs, outcomes, 0, settings.rollout_repeats)
+            simulated = len(jobs)
+            started = perf_counter()
             if jobs:
-                started = perf_counter()
                 outcomes.update(_rollout_values(
-                    (candidate, opponent), jobs, seed=training.seed, history=history,
-                    temperature=settings.rollout_temperature, max_actions=settings.rollout_max_actions,
-                    batch_size=rollout_batch_size if rollout_batch_size is not None else num_envs,
-                    match_max_moves=training.max_moves, refill=rollout_batch_size is not None,
-                    description="label MCTS policy disagreements",
+                    (candidate, opponent), jobs, description="label MCTS policy disagreements", **rollout_options,
                 ))
-                rollout_seconds = perf_counter() - started
+            initial_examples, initial_labels = _paired_results(
+                pairs, outcomes, settings.rollout_repeats, settings.minimum_paired_repeats,
+                learn_preferences=three_turn,
+            )
+            if adaptive:
+                # The extension takes the full additional budget in both
+                # worlds, regardless of which move was initially preferred.
+                extended, extension_counts = _extension_pairs(
+                    pairs, initial_labels, settings.rollout_repeats, tie_fraction, training.seed,
+                )
+                jobs = _continuation_jobs(extended, outcomes, settings.rollout_repeats, max_repeats)
+                simulated += len(jobs)
+                if jobs:
+                    outcomes.update(_rollout_values(
+                        (candidate, opponent), jobs, description="confirm MCTS policy disagreements",
+                        **rollout_options,
+                    ))
+            rollout_seconds = perf_counter() - started
     finally:
         candidate.train(modes[0])
         opponent.train(modes[1])
 
-    examples, labels = _paired_results(
-        pairs, outcomes, settings.rollout_repeats, settings.minimum_paired_repeats,
-        learn_preferences=three_turn,
-    )
+    if adaptive:
+        examples, labels = _paired_results(
+            pairs, outcomes, settings.rollout_repeats, settings.minimum_paired_repeats,
+            learn_preferences=True, repeat_budgets={pair.key: max_repeats for pair in extended},
+            minimum_per_hypothesis=settings.rollout_repeats, minimum_vote_margin=2,
+        )
+    else:
+        examples, labels = initial_examples, initial_labels
+    rescued_targets = dropped_targets = reversed_targets = 0
+    if adaptive:
+        for initial, final in zip(initial_labels, labels, strict=True):
+            before, after = initial.get("preference"), final.get("preference")
+            rescued_targets += before is None and after is not None
+            dropped_targets += before is not None and after is None
+            reversed_targets += before is not None and after is not None and before != after
     valid = any(chunk["valid"] or (chunk["partial_evaluation"] and chunk["completed_games"] > 0) for chunk in chunks)
     mcts_preferred = sum(row["reason"] == "search_advantage_confirmed" for row in labels)
     raw_preferred = sum(row["reason"] == "raw_advantage_confirmed" for row in labels)
@@ -450,12 +523,26 @@ def collect_mcts_policy_pairs(
         "counts": dict(counts), "pairs": labels,
         "mcts_preferred": mcts_preferred, "raw_preferred": raw_preferred,
         "elapsed_seconds": elapsed, "verified_per_hour": 3600 * len(examples) / elapsed if elapsed > 0 else 0.0,
+        "adaptive_rollouts": {
+            "enabled": adaptive, "initial_repeats": settings.rollout_repeats, "max_repeats": max_repeats,
+            "extended_pairs": len(extended), "informative_pairs_extended": extension_counts["informative"],
+            "incomplete_pairs_extended": extension_counts["incomplete"],
+            "tied_pairs_extended": extension_counts["tied"], "initial_targets": len(initial_examples),
+            "verified_targets": len(examples), "rescued_targets": rescued_targets,
+            "dropped_targets": dropped_targets, "reversed_targets": reversed_targets,
+        },
         "terminal_rollouts": {
-            "simulated": len(jobs), "seconds": rollout_seconds,
+            "simulated": simulated, "seconds": rollout_seconds,
             "batch_size": rollout_batch_size if rollout_batch_size is not None else num_envs,
             "refill": rollout_batch_size is not None,
         },
     }
+    if three_turn and examples:
+        weights = [row.preference_weight for row in examples]
+        report["preference_weights"] = {
+            "mean": float(np.mean(weights)), "median": float(np.median(weights)),
+            "min": float(min(weights)), "max": float(max(weights)),
+        }
     if auxiliary_out is not None:
         auxiliary_out.extend(auxiliary_rows)
         report["auxiliary"] = _auxiliary_counts(auxiliary_rows)

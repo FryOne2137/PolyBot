@@ -43,6 +43,9 @@ def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(
             assert (config.max_reply_actions, config.max_next_turn_actions, config.min_gain) == (70, 40, 0.05)
             assert settings.rollout_batch_size == 16 and pool_options["max_envs"] == 4
             assert "rollout_batch_size" not in replay_identity and "rollout_batch_size" not in pool_options
+            assert settings.rollout_max_repeats == 6 and settings.rollout_tie_extension_fraction == 0.5
+            assert settings.adaptive_rollouts_enabled
+            assert "rollout_max_repeats" not in replay_identity and "rollout_tie_extension_fraction" not in replay_identity
         else:
             assert "verified_turn_reply" not in replay_identity["pool"]
         assert seed_ledger == (tmp_path / "replay" / "maps.sqlite").resolve()
@@ -55,7 +58,13 @@ def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(
         if three_turn:
             report["collection"] = {"arena_chunks": [{
                 "three_turn_attempted_roots": 4, "three_turn_scored_roots": 3, "three_turn_changed_moves": 2,
-            }], "targets": 1}
+            }], "targets": 1, "adaptive_rollouts": {
+                "enabled": True, "initial_repeats": 3, "max_repeats": 6,
+                "extended_pairs": 1, "informative_pairs_extended": 0,
+                "incomplete_pairs_extended": 0, "tied_pairs_extended": 1,
+                "initial_targets": 0, "verified_targets": 1, "rescued_targets": 1,
+                "dropped_targets": 0, "reversed_targets": 0,
+            }, "preference_weights": {"mean": 0.25, "median": 0.25, "min": 0.25, "max": 0.25}}
         if accepted:
             if attempts > 1:
                 report["candidate_selection"] = {
@@ -77,7 +86,8 @@ def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(
     ]
     if three_turn:
         args.extend(("--three-turn", "--three-turn-reply-max-actions", "70", "--three-turn-next-max-actions", "40",
-                     "--rollout-batch-size", "16"))
+                     "--rollout-batch-size", "16", "--rollout-max-repeats", "6",
+                     "--rollout-tie-extension-fraction", "0.5"))
     else:
         args.extend(("--simulations", "16"))
     script.main(args)
@@ -98,6 +108,9 @@ def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(
             "new_mcts=1.0000 | failed=none") in output
     if three_turn:
         assert "MCTS three-turn | attempted=4 | completed=3 | selected=2 | verified=1" in output
+        assert "MCTS adaptive rollouts | repeats=3->6 | extended=1" in output
+        assert "verified=0->1 | rescued=1 | dropped=0 | reversed=0" in output
+        assert "MCTS preference confidence | mean=0.2500" in output
         assert report["verified_turn_reply"]["max_next_turn_actions"] == 40
 
 
@@ -259,3 +272,24 @@ def test_native_policy_cli_rejects_incompatible_block_options(monkeypatch, capsy
         ])
     assert error.value.code == 2
     assert f"--policy-fit-blocks {message}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("flags", "message"), [
+    (("--three-turn", "--rollout-max-repeats", "2"), "--rollout-max-repeats must be at least --rollout-repeats"),
+    (("--rollout-max-repeats", "6"), "--rollout-max-repeats above --rollout-repeats requires --three-turn"),
+    (("--three-turn", "--rollout-tie-extension-fraction", "nan"), "--rollout-tie-extension-fraction must be finite"),
+    (("--three-turn", "--rollout-tie-extension-fraction", "1.1"), "--rollout-tie-extension-fraction must be finite"),
+])
+def test_native_policy_cli_rejects_invalid_adaptive_rollout_options(monkeypatch, capsys, flags, message):
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    import train_mcts_policy as script
+
+    with pytest.raises(SystemExit) as error:
+        script._arguments([
+            "--model-in", "incumbent.pt", "--opponent", "opponent.pt",
+            "--checkpoint-dir", "models", "--replay-dir", "replay",
+            "--evaluation-seed", "201", *flags,
+        ])
+    assert error.value.code == 2
+    assert message in capsys.readouterr().err

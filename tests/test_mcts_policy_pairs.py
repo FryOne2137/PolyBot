@@ -93,6 +93,117 @@ def test_three_turn_collection_routes_raw_wins_into_policy_replay(monkeypatch):
     assert examples[0].preference == 0.0
 
 
+def _collect_adaptive_labels(monkeypatch, patterns, tie_fraction):
+    models = torch.nn.Linear(4, 1), torch.nn.Linear(4, 1)
+    settings = SimpleNamespace(
+        positions_per_game=len(patterns), hypotheses=2, rollout_repeats=3, rollout_max_repeats=6,
+        rollout_tie_extension_fraction=tie_fraction, rollout_max_actions=20, rollout_temperature=0.5,
+        minimum_paired_repeats=3, rollout_batch_size=16,
+    )
+    target = replace(_target(), comparison_index=0)
+    leaf = SimpleNamespace(terminal=None)
+    branches = (leaf, leaf)
+    calls = []
+
+    def play(*args, **kwargs):
+        collector = kwargs["belief_comparison_callback"].__self__
+        for slot, move in enumerate(patterns):
+            collector.samples[0][slot] = policy._Pair(
+                (91, 0, 0, move), 10, 11, target, (branches, branches),
+            )
+        return {"valid": True, "completed_games": 2}
+
+    def rollout(models, jobs, **kwargs):
+        assert kwargs["batch_size"] == 16 and kwargs["refill"]
+        scores_by_gain = {-2: (1, -1), -1: (1, 0), 0: (1, 1), 1: (0, 1), 2: (-1, 1)}
+        call = {(key, branch, repeat) for key, branch, repeat, _ in jobs}
+        assert len(call) == len(jobs)
+        calls.append(call)
+        outcomes = {}
+        for key, branch, repeat in call:
+            move, hypothesis = key[-2:]
+            gain = patterns[move][hypothesis][repeat]
+            scores = (1, None) if gain is None else scores_by_gain[gain]
+            outcomes[key, branch, repeat] = scores[branch]
+        return outcomes
+
+    monkeypatch.setattr(policy, "evaluate_matches_pool", play)
+    monkeypatch.setattr(policy, "_rollout_values", rollout)
+    examples, report = policy.collect_mcts_policy_pairs(
+        *models, TrainingConfig(), MCTSConfig(simulations=64, particles=2), [91], settings=settings,
+        pool_options={"max_envs": 2, "verified_turn_reply": object()},
+    )
+    return examples, report, calls
+
+
+def _expected_jobs(moves, repeats):
+    return {
+        ((91, 0, 0, move, hypothesis), branch, repeat)
+        for move in moves for hypothesis in range(2) for branch in range(2) for repeat in repeats
+    }
+
+
+def test_adaptive_rollouts_recheck_both_preferences_and_require_complete_worlds(monkeypatch):
+    patterns = {
+        # Stable MCTS preference and an initially unconfirmed raw preference.
+        1: ([2, 2, 0, 0, 0, 0], [2, 2, 0, 0, 0, 0]),
+        2: ([-2, 0, 0, -2, -2, 0], [0, 0, 0, -2, 0, 0]),
+        # Contradictory worlds, including a formerly admitted MCTS target.
+        3: ([2, 0, 0, 0, 0, 0], [-2, 0, 0, 0, 0, 0]),
+        4: ([2, 0, 0, -2, -2, -2], [2, 0, 0, 0, 0, 0]),
+        # Additional evidence reverses the initial MCTS preference.
+        5: ([2, 0, 0, -2, -2, -2], [2, 0, 0, -2, -2, -2]),
+        # One incomplete world gains enough evidence; another remains incomplete.
+        6: ([2, 0, 0, 2, 0, 0], [None, None, 0, 2, 2, 0]),
+        7: ([2, 2, 2, 2, 0, 0], [None, None, 0, None, None, 0]),
+        # The world means agree, but a margin of one directional vote is weak.
+        8: ([1, 1, 1, -1, -1, -1], [2, 0, 0, 0, 0, 0]),
+        9: ([0, 0, 0, 2, 2, 2], [0, 0, 0, 2, 2, 2]),
+    }
+    examples, report, calls = _collect_adaptive_labels(monkeypatch, patterns, tie_fraction=0.0)
+
+    # Each new repeat uses both branches on each original hypothesis. No repeat
+    # is replayed with the old RNG key, and initial ties consume no extra budget.
+    assert calls == [_expected_jobs(patterns, range(3)), _expected_jobs(range(1, 9), range(3, 6))]
+    assert report["terminal_rollouts"]["simulated"] == sum(map(len, calls))
+    preferences = {row["move"]: row["preference"] for row in report["pairs"] if "preference" in row}
+    assert preferences == {1: 1.0, 2: 0.0, 5: 0.0, 6: 1.0}
+    assert len(examples) == report["targets"] == 4
+    assert report["mcts_preferred"] == report["raw_preferred"] == 2
+    outcomes = {row["move"]: row for row in report["pairs"]}
+    assert outcomes[1]["completed_repeats"] == 12
+    assert outcomes[1]["preference_weight"] == pytest.approx(1 / 9)
+    assert outcomes[7]["reason"] == "insufficient_complete_rollouts"
+    assert outcomes[3]["reason"] == outcomes[4]["reason"] == "conflicting_hypotheses"
+    assert outcomes[9]["completed_repeats"] == 6
+    adaptive = report["adaptive_rollouts"]
+    assert adaptive["enabled"]
+    assert adaptive["initial_repeats"] == 3 and adaptive["max_repeats"] == 6
+    assert adaptive["extended_pairs"] == 8
+    assert adaptive["informative_pairs_extended"] == 6
+    assert adaptive["incomplete_pairs_extended"] == 2
+    assert adaptive["tied_pairs_extended"] == 0
+    assert adaptive["initial_targets"] == 5
+    assert adaptive["verified_targets"] == 4
+    assert adaptive["rescued_targets"] == 2
+    assert adaptive["dropped_targets"] == 3
+    assert adaptive["reversed_targets"] == 1
+
+
+@pytest.mark.parametrize("tie_fraction", [0.0, 1.0])
+def test_adaptive_rollouts_respect_tied_pair_budget(monkeypatch, tie_fraction):
+    patterns = {1: ([0, 0, 0, 2, 2, 2], [0, 0, 0, 2, 2, 2])}
+    examples, report, calls = _collect_adaptive_labels(monkeypatch, patterns, tie_fraction=tie_fraction)
+    expected = [_expected_jobs(patterns, range(3))]
+    if tie_fraction:
+        expected.append(_expected_jobs(patterns, range(3, 6)))
+    assert calls == expected
+    assert report["adaptive_rollouts"]["tied_pairs_extended"] == int(tie_fraction)
+    assert report["adaptive_rollouts"]["rescued_targets"] == len(examples) == int(tie_fraction)
+    if examples:
+        assert examples[0].preference == 1.0
+
+
 def test_policy_collection_keeps_other_chunks_and_pairs_seeds_with_each_hypothesis(monkeypatch):
     candidate, opponent = torch.nn.Linear(4, 1), torch.nn.Linear(4, 1).eval()
     settings = SimpleNamespace(positions_per_game=1, hypotheses=2, rollout_repeats=2, rollout_max_actions=20,

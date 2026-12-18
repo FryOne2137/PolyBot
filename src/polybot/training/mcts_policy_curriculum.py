@@ -54,6 +54,8 @@ class MCTSPolicyCurriculum:
     candidate_confirmation_maps: int = 0
     policy_fit_blocks: int = 0
     arena_on_positive_screen: bool = False
+    rollout_max_repeats: int | None = None
+    rollout_tie_extension_fraction: float = 0.25
 
     def __post_init__(self):
         if self.collection_maps < 2 or not 2 <= self.minimum_arena_maps <= self.arena_maps:
@@ -63,6 +65,10 @@ class MCTSPolicyCurriculum:
             raise ValueError("native MCTS policy and rollout budgets must be positive")
         if self.rollout_batch_size is not None and self.rollout_batch_size < 1:
             raise ValueError("terminal rollout batch size must be positive")
+        if self.rollout_max_repeats is not None and self.rollout_max_repeats < self.rollout_repeats:
+            raise ValueError("maximum rollout repeats must be at least the initial rollout repeats")
+        if not np.isfinite(self.rollout_tie_extension_fraction) or not 0 <= self.rollout_tie_extension_fraction <= 1:
+            raise ValueError("rollout tie extension fraction must be finite and between zero and one")
         if self.arena_max_moves is not None and self.arena_max_moves < 1:
             raise ValueError("arena move limit must be positive")
         if self.policy_fit_attempts < 1 or self.candidate_screen_maps < 2:
@@ -91,6 +97,10 @@ class MCTSPolicyCurriculum:
     @property
     def screens_candidates(self):
         return self.policy_fit_blocks > 0 or self.policy_fit_attempts > 1
+
+    @property
+    def adaptive_rollouts_enabled(self):
+        return self.rollout_max_repeats is not None and self.rollout_max_repeats > self.rollout_repeats
 
 
 def _reserve_map_schedules(path, requests):
@@ -406,6 +416,8 @@ def run_mcts_policy_round(
         raise ValueError("native policy training requires a search budget that can visit an action")
     verified_turn_reply = pool_options.get("verified_turn_reply")
     joint = verified_turn_reply is not None
+    if settings.adaptive_rollouts_enabled and not joint:
+        raise ValueError("adaptive rollout repeats require three-turn training")
     if settings.policy_fit_blocks and (not joint or proposal is not None):
         raise ValueError("policy fit blocks require three-turn training")
     if verified_turn_reply is not None and (mcts.simulations, mcts.particles, settings.hypotheses) != (64, 2, 2):

@@ -309,16 +309,20 @@ def test_third_turn_uses_cached_action_and_stops_before_opponent_acts(monkeypatc
         return policy_output_for(worlds, [0.25] * len(worlds))
 
     monkeypatch.setattr(search, "_forward", forward)
-    reply = search.score_paired_replies([first, second], [309, 104], [1, 1], histories, prepare_followup=True)
+    reply = search.score_paired_replies(
+        [first, second], [309, 104], [1, 1], histories, prepare_followup=True, capture_traces=True,
+    )
     np.testing.assert_array_equal(reply.scores, [[0.25, 0.25]])
     np.testing.assert_array_equal(reply.next_actions, [41, 51])
     assert reply.simulated_actions == 4
     assert reply.inference_rows == 3
+    assert reply.action_traces == ((309, 31), (104, 32))
 
     result = search.score_followup_turns([first, second], [1, 1], histories, reply.next_actions, reply.scores,
-                                         max_actions=2)
+                                         max_actions=2, capture_traces=True)
 
     np.testing.assert_array_equal(result.scores, [[-0.75, terminal_score]])
+    assert result.action_traces == ((41, 42), (51,))
     assert first.actions == [309, 31, 41, 42] and second.actions == [104, 32, 51]
     assert (result.simulated_actions, result.inference_rows, result.unfinished_branches) == (3, 2, 0)
     assert inference == [

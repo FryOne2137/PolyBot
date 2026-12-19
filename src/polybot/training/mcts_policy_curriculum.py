@@ -56,6 +56,7 @@ class MCTSPolicyCurriculum:
     arena_on_positive_screen: bool = False
     rollout_max_repeats: int | None = None
     rollout_tie_extension_fraction: float = 0.25
+    completed_plan_targets: bool = False
 
     def __post_init__(self):
         if self.collection_maps < 2 or not 2 <= self.minimum_arena_maps <= self.arena_maps:
@@ -149,6 +150,9 @@ def _policy_replay(path, identity, examples, map_seeds, training_maps, capacity=
                     "comparison_index": row.comparison_index, "preference": row.preference,
                     "preference_weight": row.preference_weight,
                 }
+                if row.value_features is not None:
+                    comparison["value_features"] = row.value_features.detach().cpu().numpy()
+                    comparison["value_targets"] = row.value_targets.detach().cpu().numpy()
             np.savez_compressed(
                 data, actions=row.actions.numpy(), probability=row.probability.numpy(), index=row.index, **comparison,
             )
@@ -182,6 +186,9 @@ def _policy_replay(path, identity, examples, map_seeds, training_maps, capacity=
                     "comparison_index": int(data["comparison_index"]), "preference": float(data["preference"]),
                     "preference_weight": float(data["preference_weight"]),
                 }
+                if "value_features" in data:
+                    comparison["value_features"] = torch.from_numpy(data["value_features"])
+                    comparison["value_targets"] = torch.from_numpy(data["value_targets"])
             targets.append(TurnPlanPolicyTarget(
                 torch.from_numpy(data["actions"]), torch.from_numpy(data["probability"]), int(data["index"]), **comparison,
             ))
@@ -416,6 +423,8 @@ def run_mcts_policy_round(
         raise ValueError("native policy training requires a search budget that can visit an action")
     verified_turn_reply = pool_options.get("verified_turn_reply")
     joint = verified_turn_reply is not None
+    if settings.completed_plan_targets and not joint:
+        raise ValueError("completed policy plan targets require verified turn search")
     if settings.adaptive_rollouts_enabled and not joint:
         raise ValueError("adaptive rollout repeats require three-turn training")
     if settings.policy_fit_blocks and (not joint or proposal is not None):
@@ -440,7 +449,9 @@ def run_mcts_policy_round(
         _check_proposal(candidate, proposal, joint)
     identity_data = {**replay_identity, "candidate": model_fingerprint(candidate)}
     if verified_turn_reply is not None:
-        identity_data["verified_turn_reply"] = asdict(verified_turn_reply)
+        identity_data["verified_turn_reply"] = verified_turn_reply.replay_options()
+    if settings.completed_plan_targets:
+        identity_data["policy_target_source"] = "completed_turn_plans"
     identity = _fingerprint(identity_data)
     collection_maps, screen_maps, confirmation_maps, arena_maps = _reserve_maps(
         seed_ledger, training.seed, evaluation_seed, settings,
@@ -453,6 +464,7 @@ def run_mcts_policy_round(
         "mode": "three_turn" if verified_turn_reply is not None else "native_mcts",
         "training_heads": ["policy", "value", "belief"] if joint else ["policy"],
         "arena_max_moves": settings.arena_max_moves or training.max_moves,
+        "policy_target_source": identity_data.get("policy_target_source", "first_actions"),
     }
     if joint:
         report["verified_turn_reply"] = asdict(verified_turn_reply)
@@ -493,6 +505,9 @@ def run_mcts_policy_round(
         report.update(collection=collection, replay_targets=len(replay), replay_maps=sorted(maps))
         if joint:
             report["replay_preferences"] = sum(row.comparison_index is not None for row in replay)
+            report["replay_paired_plan_value_worlds"] = sum(
+                len(row.value_targets) for row in replay if row.value_targets is not None
+            )
             # The collector filters terminal labels by completed pairs and
             # retains failed training roots with belief supervision only.
             auxiliary = joint_aux_replay(seed_ledger, identity, auxiliary, collection_maps)
@@ -503,6 +518,12 @@ def run_mcts_policy_round(
                 bool(getattr(row, "engine_action_constraint_priority", False)) for row in auxiliary
             )
         print(f"native policy collection | new={len(examples)} | replay={len(replay)} | maps={len(maps)}", flush=True)
+        if settings.completed_plan_targets:
+            print(
+                f"MCTS completed plans | new={len(examples)} | "
+                f"new_value_pairs={collection.get('paired_plan_value_worlds', 0)} | "
+                f"replay_value_pairs={report['replay_paired_plan_value_worlds']}", flush=True,
+            )
         if len(replay) < settings.minimum_positive_positions or len(maps) < 2:
             report["reason"] = "insufficient_verified_moves" if valid else "collection_invalid"
             return report

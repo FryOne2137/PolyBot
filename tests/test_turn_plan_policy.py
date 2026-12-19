@@ -44,3 +44,19 @@ def test_pairs_and_single_targets_keep_full_legal_anchor_in_one_batch():
 def test_policy_target_rejects_invalid_pair_metadata(given):
     with pytest.raises(ValueError):
         TurnPlanPolicyTarget(torch.eye(2), torch.full((2,), 0.5), **({"index": 0} | given))
+
+
+@pytest.mark.parametrize(("features", "targets"), [
+    (None, torch.zeros(1, 2)),
+    (torch.zeros(1, 2, 3), None),
+    (torch.zeros(2, 3), torch.zeros(1, 2)),
+    (torch.zeros(1, 2, 3), torch.zeros(2, 2)),
+    (torch.zeros(1, 2, 3), torch.full((1, 2), 1.1)),
+    (torch.full((1, 2, 3), float("nan")), torch.zeros(1, 2)),
+])
+def test_policy_target_rejects_invalid_paired_leaf_values(features, targets):
+    with pytest.raises(ValueError, match="paired leaf values"):
+        TurnPlanPolicyTarget(
+            torch.eye(2), torch.full((2,), 0.5), 0, comparison_index=1,
+            value_features=features, value_targets=targets,
+        )

@@ -252,7 +252,8 @@ def test_native_actor_search_and_raw_step_have_disjoint_lifecycles():
         pool.step_public_into_checked(np.zeros(2, dtype=np.int32), state_ids, request)
 
 
-def test_verified_three_turn_publishes_alternative_even_when_raw_is_played(monkeypatch):
+@pytest.mark.parametrize("capture_traces", [False, True])
+def test_verified_three_turn_publishes_alternative_even_when_raw_is_played(monkeypatch, capture_traces):
     from PolyEnv import SelfPlayPool
 
     from polybot.evaluation.verified_turn_reply import VerifiedTurnReply, VerifiedTurnReplyConfig
@@ -287,10 +288,18 @@ def test_verified_three_turn_publishes_alternative_even_when_raw_is_played(monke
         mask = self.search_mask(request, active)
         self.comparison_columns.fill(-1)
         self.comparison_columns[mask] = selected[mask]
+        self.comparison_traces.clear()
+        if self.capture_plan_traces:
+            for row in np.flatnonzero(mask):
+                self.comparison_traces[int(row)] = (((0, 7), (int(root["action_id"][row, selected[row]]), 8)),) * 2
         approved = mask & (request["to_play"] == 0)
         declined = np.flatnonzero(mask & ~approved)
         selected[declined] = raw_policy[declined].argmax(axis=1)
         return approved
+
+    def compare(context, _request, row, raw, alternate, _particles, **kwargs):
+        assert kwargs == ({"plan_traces": (((raw, 7), (alternate, 8)),) * 2} if capture_traces else {})
+        comparisons.append((context["game_index"], context["move"], raw, alternate))
 
     monkeypatch.setattr(RoutedPoolSearch, "direct_policy_value", raw_end_turn)
     monkeypatch.setattr(RoutedPoolSearch, "_actor_particles",
@@ -304,9 +313,7 @@ def test_verified_three_turn_publishes_alternative_even_when_raw_is_played(monke
         belief_decision_callback=lambda context, _request, row, raw, selected, _particles: decisions.append(
             (context["game_index"], context["move"], raw, selected),
         ),
-        belief_comparison_callback=lambda context, _request, row, raw, alternate, _particles: comparisons.append(
-            (context["game_index"], context["move"], raw, alternate),
-        ),
+        belief_comparison_callback=compare, capture_verified_plan_traces=capture_traces,
         action_callback=lambda _indices, _request, actions: played.append(actions.tolist()),
     )
     assert summary["valid"] and summary["completed_games"] == 2

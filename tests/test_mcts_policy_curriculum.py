@@ -1,5 +1,5 @@
 from copy import deepcopy
-from dataclasses import asdict, replace
+from dataclasses import replace
 import sqlite3
 from types import SimpleNamespace
 
@@ -511,7 +511,8 @@ def test_joint_mcts_replay_runs_ten_blocks_and_rolls_back_moments(monkeypatch, t
     )
     train_maps, _, _, _ = curriculum._reserve_maps(ledger, 101, 201, replace(settings, replay_only=False))
     identity = curriculum._fingerprint({
-        "candidate": curriculum.model_fingerprint(candidate), "verified_turn_reply": asdict(reply),
+        "candidate": curriculum.model_fingerprint(candidate),
+        "verified_turn_reply": {"max_reply_actions": 64, "max_next_turn_actions": 32, "min_gain": 0.05},
     })
     target = TurnPlanPolicyTarget(torch.ones(2, 4), torch.tensor([0.3, 0.7]), 1)
     curriculum._policy_replay(ledger, identity, [target, target], train_maps, train_maps)

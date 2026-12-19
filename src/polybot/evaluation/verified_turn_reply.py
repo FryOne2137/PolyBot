@@ -1,6 +1,6 @@
-"""Verify a native MCTS proposal through the end of the next own turn."""
+"""Verify a native MCTS proposal with matched turn continuations."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 import numpy as np
 
@@ -19,18 +19,27 @@ class VerifiedTurnReplyConfig:
     max_reply_actions: int = 64
     max_next_turn_actions: int = 32
     min_gain: float = 0.05
+    require_particle_agreement: bool = False
 
     def __post_init__(self):
-        if self.max_reply_actions < 1 or self.max_next_turn_actions < 1:
-            raise ValueError("verified-policy turn action limits must be positive")
+        if self.max_reply_actions < 1 or self.max_next_turn_actions < 0:
+            raise ValueError("verified-policy requires a positive reply budget and a nonnegative follow-up budget")
         if not 0 <= self.min_gain <= 2:
             raise ValueError("verified-policy turn value gain must be in [0, 2]")
+
+    def replay_options(self):
+        options = asdict(self)
+        if not self.require_particle_agreement:
+            # Keep the existing replay identity when the legacy decision rule is used.
+            options.pop("require_particle_agreement")
+        return options
 
 
 class VerifiedTurnReply(PublicGameMirrors):
     """Compare the public raw move and the native proposal in the same worlds."""
 
-    def __init__(self, models, device, training, seeds, config, visible_action_history, *, value_scale):
+    def __init__(self, models, device, training, seeds, config, visible_action_history, *, value_scale,
+                 capture_plan_traces=False):
         if len(training.player_tribes) != 2 or len(models) != 2:
             raise ValueError("verified-policy three-turn planning requires two players and models")
         if not 0 <= value_scale <= 1:
@@ -38,6 +47,7 @@ class VerifiedTurnReply(PublicGameMirrors):
         super().__init__(training, seeds, visible_action_history)
         self.config = config
         self.value_scale = value_scale
+        self.capture_plan_traces = capture_plan_traces
         self.search = TurnReplySearch(
             models[0], models[1], device, candidates=_CANDIDATES, particles=_HYPOTHESES,
             visible_action_history=visible_action_history, max_rollout_actions=config.max_reply_actions,
@@ -45,10 +55,11 @@ class VerifiedTurnReply(PublicGameMirrors):
         )
         self.previous_players = np.full(len(seeds), -1, dtype=np.int32)
         self.comparison_columns = np.full(len(seeds), -1, dtype=np.int32)
+        self.comparison_traces: dict[int, tuple[tuple[tuple[int, ...], tuple[int, ...]], ...]] = {}
         self.stats = dict.fromkeys((
             "turn_starts", "attempted_roots", "scored_roots", "changed_moves", "unavailable_roots",
             "insufficient_particles", "incomplete_reply_roots", "incomplete_next_turn_roots",
-            "simulated_actions", "inference_rows",
+            "simulated_actions", "inference_rows", "particle_disagreement_roots",
         ), 0)
         self.stats.update(refinement_seconds=0.0, mirror_seconds=0.0)
 
@@ -103,6 +114,7 @@ class VerifiedTurnReply(PublicGameMirrors):
     def refine(self, request, root, active, selected, particles, raw_policy):
         """Select a challenger and expose all completed comparisons for labeling."""
         self.comparison_columns.fill(-1)
+        self.comparison_traces.clear()
         ready = self.search_mask(request, active)
         self.stats["turn_starts"] += int(ready.sum())
         verified = np.zeros(len(selected), dtype=bool)
@@ -147,10 +159,11 @@ class VerifiedTurnReply(PublicGameMirrors):
         if not pending:
             return verified
 
-        # Prepare the first action of our next turn without using the
-        # intermediate value to choose either finalist.
+        use_followup = self.config.max_next_turn_actions > 0
+        trace_option = {"capture_traces": True} if self.capture_plan_traces else {}
         reply = self.search.score_paired_replies(
-            branches, actions, players, journals, prepare_followup=True, value_scale=0.0,
+            branches, actions, players, journals, prepare_followup=use_followup,
+            value_scale=0.0 if use_followup else self.value_scale, **trace_option,
         )
         self.stats["simulated_actions"] += reply.simulated_actions
         self.stats["inference_rows"] += reply.inference_rows
@@ -160,24 +173,37 @@ class VerifiedTurnReply(PublicGameMirrors):
         if not len(complete_replies):
             return verified
 
-        indexes = (complete_replies[:, None] * _BRANCHES + np.arange(_BRANCHES)).ravel()
-        next_turn = self.search.score_followup_turns(
-            [branches[i] for i in indexes], [players[i] for i in indexes], [journals[i] for i in indexes],
-            reply.next_actions[indexes], reply_scores[complete_replies].reshape(-1, _CANDIDATES),
-            max_actions=self.config.max_next_turn_actions, value_scale=self.value_scale,
-        )
-        self.stats["simulated_actions"] += next_turn.simulated_actions
-        self.stats["inference_rows"] += next_turn.inference_rows
-        for i, scores in zip(
-            complete_replies, next_turn.scores.reshape(-1, _HYPOTHESES, _CANDIDATES), strict=True,
-        ):
+        scored = reply_scores[complete_replies]
+        followup_traces = None
+        if use_followup:
+            indexes = (complete_replies[:, None] * _BRANCHES + np.arange(_BRANCHES)).ravel()
+            next_turn = self.search.score_followup_turns(
+                [branches[i] for i in indexes], [players[i] for i in indexes], [journals[i] for i in indexes],
+                reply.next_actions[indexes], scored.reshape(-1, _CANDIDATES),
+                max_actions=self.config.max_next_turn_actions, value_scale=self.value_scale, **trace_option,
+            )
+            self.stats["simulated_actions"] += next_turn.simulated_actions
+            self.stats["inference_rows"] += next_turn.inference_rows
+            scored = next_turn.scores.reshape(-1, _HYPOTHESES, _CANDIDATES)
+            followup_traces = next_turn.action_traces
+        for offset, (i, scores) in enumerate(zip(complete_replies, scored, strict=True)):
             if not np.isfinite(scores).all():
                 self.stats["incomplete_next_turn_roots"] += 1
                 continue
             self.stats["scored_roots"] += 1
             row, proposal = pending[i]
             self.comparison_columns[row] = proposal
-            if (scores[:, 1] - scores[:, 0]).mean() > self.config.min_gain:
+            if self.capture_plan_traces:
+                traces = reply.action_traces[i * _BRANCHES:(i + 1) * _BRANCHES]
+                if followup_traces is not None:
+                    suffixes = followup_traces[offset * _BRANCHES:(offset + 1) * _BRANCHES]
+                    traces = tuple(prefix + suffix for prefix, suffix in zip(traces, suffixes, strict=True))
+                self.comparison_traces[row] = ((traces[0], traces[1]), (traces[2], traces[3]))
+            gains = scores[:, 1] - scores[:, 0]
+            if gains.mean() > self.config.min_gain:
+                if self.config.require_particle_agreement and (gains < 0).any():
+                    self.stats["particle_disagreement_roots"] += 1
+                    continue
                 selected[row] = proposal
                 verified[row] = True
                 self.stats["changed_moves"] += 1

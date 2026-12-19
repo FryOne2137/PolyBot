@@ -2264,7 +2264,8 @@ def evaluate_matches_pool(
     action_callback: ActionCallback | None = None,
     decision_callback: DecisionCallback | None = None,
     belief_decision_callback: BeliefDecisionCallback | None = None,
-    belief_comparison_callback: BeliefDecisionCallback | None = None,
+    belief_comparison_callback: Callable[..., None] | None = None,
+    capture_verified_plan_traces: bool = False,
     training_position_callback: TrainingPositionCallback | None = None,
     model_b_search_top_actions: int | None = None,
     model_b_search_random_actions: int | None = None,
@@ -2315,8 +2316,9 @@ def evaluate_matches_pool(
     hypothetical maps from that search, including any successful recovery.
 
     ``belief_comparison_callback`` publishes raw and challenger for every
-    complete verified three-turn comparison, including when raw is played.
-    It uses the same packet and timing as the decision callback.
+    complete verified turn comparison, including when raw is played.
+    It uses the same packet and timing as the decision callback. With
+    ``capture_verified_plan_traces``, it also receives ``plan_traces`` by keyword.
 
     ``training_position_callback`` runs after move selection and may request
     the real map for supervised labels before the position is advanced.
@@ -2328,7 +2330,7 @@ def evaluate_matches_pool(
     It uses the same accepted hypotheses and leaves the native visit counts alone.
 
     ``verified_turn_reply`` compares the raw and MCTS first moves at turn
-    starts through a complete third turn. Remaining decisions use raw.
+    starts through the opponent reply or the next own turn. Remaining decisions use raw.
 
     ``turn_plan`` compares full turns without native tree expansion. Model A falls
     back to its public raw policy whenever a simulated plan cannot be followed.
@@ -2363,6 +2365,8 @@ def evaluate_matches_pool(
         raise ValueError("belief decision collection requires native MCTS model A, raw model B and fixed pairs")
     if belief_comparison_callback is not None and verified_turn_reply is None:
         raise ValueError("belief comparison collection requires verified three-turn evaluation")
+    if capture_verified_plan_traces and belief_comparison_callback is None:
+        raise ValueError("verified plan traces require a belief comparison callback")
     if turn_reply is not None and (not model_a_uses_mcts or model_b_uses_mcts or replace_failed_pairs):
         raise ValueError("turn-reply evaluation requires MCTS model A, raw model B and fixed pairs")
     if verified_turn_reply is not None:
@@ -2453,7 +2457,7 @@ def evaluate_matches_pool(
     chunk_limit = max(2, int(max_envs) - int(max_envs) % 2)
     mode_label = "turn plan" if turn_plan is not None else ("raw" if raw_only else "MCTS")
     if verified_turn_reply is not None:
-        mode_label = "three-turn MCTS"
+        mode_label = "three-turn MCTS" if verified_turn_reply.max_next_turn_actions else "turn-reply MCTS"
     with tqdm(
         total=games,
         desc=f"evaluate {mode_label} {model_a_label} vs {model_b_label}",
@@ -2497,6 +2501,7 @@ def evaluate_matches_pool(
                 verified_reply = VerifiedTurnReply(
                     (model_a, model_b), search.device, training, seeds, verified_turn_reply,
                     visible_action_history, value_scale=0.0 if zero_leaf_values else leaf_value_scale,
+                    capture_plan_traces=capture_verified_plan_traces,
                 )
             reply = None
             if turn_reply is not None:
@@ -2794,7 +2799,13 @@ def evaluate_matches_pool(
                                     "map_seed": int(seeds[row]), "game_index": int(indices[row]),
                                     "seat": int(request["to_play"][row]), "move": int(moves[row]),
                                 }
-                                callback(context, request, int(row), raw_action, search_action, accepted_worlds[-1][row])
+                                trace_options = {}
+                                if capture_verified_plan_traces and callback is belief_comparison_callback:
+                                    trace_options["plan_traces"] = verified_reply.comparison_traces[int(row)]
+                                callback(
+                                    context, request, int(row), raw_action, search_action,
+                                    accepted_worlds[-1][row], **trace_options,
+                                )
                 if action_callback is not None:
                     action_callback(indices, request, actions)
                 if decision_callback is not None:

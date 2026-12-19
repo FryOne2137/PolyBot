@@ -9,7 +9,10 @@ from time import perf_counter
 import numpy as np
 import torch
 
-from ..data.polyenv_features import bounded_visible_events, global_features_from_obs, native_global_features
+from ..data.polyenv_features import (
+    belief_world_events, bounded_visible_events, event_action_history, global_features_from_obs,
+    native_global_features, packets_to_tensors,
+)
 from ..evaluation.turn_reply import PublicGameMirrors
 from ..planning.turn_plan import TurnPlanLeaf
 from ..planning.turn_reply import _outcome
@@ -33,26 +36,35 @@ class _Pair:
     hypotheses: tuple[tuple[TurnPlanLeaf, TurnPlanLeaf], ...]
 
 
-def _play_first_action(source, tokens, player, action, legal):
+def _play_plan(source, tokens, player, actions, legal):
     world = source.make_belief_env(tokens, perspective=player)
     if world.is_done() or not np.array_equal(world.legal_action_ids_fast(), legal):
         raise ValueError("detached MCTS root has a different legal action list")
-    valid, done, _, winner, _ = world.step_fast(action)
-    if not valid:
-        raise ValueError("detached MCTS root rejected its public legal action")
-    return world, _outcome(winner, player) if done else None
+    for index, action in enumerate(actions):
+        valid, done, _, winner, _ = world.step_fast(action)
+        if not valid:
+            raise ValueError("detached MCTS plan rejected a recorded action")
+        if done:
+            if index != len(actions) - 1:
+                raise ValueError("detached MCTS plan continues past a terminal state")
+            return world, _outcome(winner, player)
+    return world, None
 
 
-def _branch(source, tokens, player, action, legal, journal):
+def _branch(source, tokens, player, action, legal, journal, *, trace=None):
+    actions = (action,) if trace is None else tuple(trace)
+    if not actions or actions[0] != action:
+        raise ValueError("detached MCTS plan does not begin with its root action")
+
     def replay():
-        return _play_first_action(source, tokens, player, action, legal)
+        return _play_plan(source, tokens, player, actions, legal)
 
     world, terminal = replay()
 
     def make_world():
         return replay()[0]
 
-    return TurnPlanLeaf(world, None, terminal, journal, make_world, actions_taken=1)
+    return TurnPlanLeaf(world, None, terminal, journal, make_world, actions_taken=len(actions))
 
 
 class _PairCollector(PublicGameMirrors):
@@ -83,7 +95,7 @@ class _PairCollector(PublicGameMirrors):
             self.action_prefixes[index].append(int(global_actions[index]))
         self._advance_mirrors(global_actions, active)
 
-    def capture(self, context, request, row, raw_action, search_action, completed_maps):
+    def capture(self, context, request, row, raw_action, search_action, completed_maps, *, plan_traces=None):
         self.counts["search_disagreements"] += 1
         index, player = int(context["game_index"]), int(context["seat"])
         self.seen[index] += 1
@@ -118,8 +130,20 @@ class _PairCollector(PublicGameMirrors):
         # build actor-scoped hypotheses; decisions and labels use detached games.
         frozen = source.clone()
         journal = bounded_visible_events(source, self.history)
+        actions = (raw_action, search_action)
+        if getattr(self.settings, "completed_plan_targets", False):
+            if (plan_traces is None or len(plan_traces) != len(completed_maps)
+                    or any(len(traces) != len(actions) for traces in plan_traces)):
+                self.counts["unavailable_plan_traces"] += 1
+                return
+            remaining = self.training.max_moves - int(context["move"])
+            if any(len(trace) > remaining for traces in plan_traces for trace in traces):
+                self.counts["plans_past_move_limit"] += 1
+                return
+        else:
+            plan_traces = None
         hypotheses, seen = [], set()
-        for tokens in completed_maps:
+        for index_in_batch, tokens in enumerate(completed_maps):
             tokens = np.array(tokens, dtype=np.int32, order="C", copy=True)
             identity = tokens.tobytes()
             if identity in seen:
@@ -127,8 +151,13 @@ class _PairCollector(PublicGameMirrors):
                 continue
             seen.add(identity)
             try:
-                hypothesis = tuple(_branch(frozen, tokens, player, action, legal, journal)
-                                   for action in (raw_action, search_action))
+                if plan_traces is None:
+                    hypothesis = tuple(_branch(frozen, tokens, player, action, legal, journal) for action in actions)
+                else:
+                    hypothesis = tuple(
+                        _branch(frozen, tokens, player, action, legal, journal, trace=trace)
+                        for action, trace in zip(actions, plan_traces[index_in_batch], strict=True)
+                    )
             except ValueError:
                 self.counts["rejected_hypotheses"] += 1
                 continue
@@ -337,6 +366,61 @@ def _extension_pairs(pairs, initial_labels, repeats, tie_fraction, seed):
     return extended, counts
 
 
+@torch.no_grad()
+def _attach_plan_values(candidate, pairs, labels, examples, history, batch_size):
+    """Supervise the same value inputs used to compare completed plans."""
+    worlds, journals, groups = [], [], []
+    admitted = (pair_and_label for pair_and_label in zip(pairs, labels, strict=True)
+                if "preference" in pair_and_label[1])
+    for pair_index, (pair, row) in enumerate(admitted):
+        player = pair.key[2]
+        for branches, repeats in zip(pair.hypotheses, row["terminal_scores_by_hypothesis"], strict=True):
+            if any(leaf.terminal is not None for leaf in branches):
+                continue
+            complete = [scores for scores in repeats if all(score is not None for score in scores)]
+            if not complete:
+                continue
+            observers = [int(leaf.world.current_player()) for leaf in branches]
+            if observers[0] != observers[1]:
+                raise RuntimeError("paired plan value requires the same leaf observer")
+            sign = 1.0 if observers[0] == player else -1.0
+            groups.append((pair_index, sign * np.mean(complete, axis=0)))
+            for leaf in branches:
+                worlds.append(leaf.world)
+                journals.append(belief_world_events(leaf.world, leaf.source_events, player, history))
+    if not groups:
+        return examples
+
+    device = next(candidate.parameters()).device
+    states = []
+    for start in range(0, len(worlds), batch_size):
+        stop = start + batch_size
+        events = journals[start:stop]
+        packets = [world.model_request_numpy() for world in worlds[start:stop]]
+        tensors = packets_to_tensors(packets, device, events)
+        histories, masks = zip(*(event_action_history(events_, history) for events_ in events), strict=True)
+        output = candidate(
+            tensors.map_tokens, tensors.global_features, tensors.action_categorical,
+            tensors.action_continuous, tensors.action_mask, tensors.event_features,
+            action_history=torch.as_tensor(np.stack(histories), dtype=torch.float32, device=device),
+            action_history_mask=torch.as_tensor(np.stack(masks), dtype=torch.bool, device=device),
+            include_belief=False,
+        )
+        states.append(output.state.float().cpu())
+    paired_states = torch.cat(states).reshape(len(groups), 2, -1)
+    by_example = {}
+    for (index, targets), features in zip(groups, paired_states, strict=True):
+        if torch.isfinite(features).all():
+            by_example.setdefault(index, []).append((features, targets))
+    for index, world_values in by_example.items():
+        features, targets = zip(*world_values, strict=True)
+        examples[index] = replace(
+            examples[index], value_features=torch.stack(features),
+            value_targets=torch.as_tensor(np.stack(targets), dtype=torch.float32),
+        )
+    return examples
+
+
 def collect_mcts_policy_pairs(
     candidate, opponent, training, mcts, maps, *, settings, pool_options,
     auxiliary_out: list[TrainingExample] | None = None, auxiliary_positions_per_game: int = 12,
@@ -362,8 +446,11 @@ def collect_mcts_policy_pairs(
     seeds = [int(seed) for seed in maps for _ in range(2)]
     options = dict(pool_options)
     three_turn = options.get("verified_turn_reply") is not None
+    completed_plans = getattr(settings, "completed_plan_targets", False)
     if three_turn and settings.hypotheses != 2:
         raise ValueError("verified three-turn policy labels require both search hypotheses")
+    if completed_plans and not three_turn:
+        raise ValueError("completed policy plan targets require verified turn search")
     max_repeats = getattr(settings, "rollout_max_repeats", None)
     if max_repeats is None:
         max_repeats = settings.rollout_repeats
@@ -392,6 +479,8 @@ def collect_mcts_policy_pairs(
         turn_reply=None,
         turn_plan=None, plan_pair_callback=None, plan_move_callback=None, plan_diagnostic_callback=None,
     )
+    if completed_plans:
+        options["capture_verified_plan_traces"] = True
     pairs, chunks, counts = [], [], Counter()
     auxiliary_rows = []
     chunk_size = num_envs - num_envs % 2
@@ -487,18 +576,22 @@ def collect_mcts_policy_pairs(
                         **rollout_options,
                     ))
             rollout_seconds = perf_counter() - started
+            if adaptive:
+                examples, labels = _paired_results(
+                    pairs, outcomes, settings.rollout_repeats, settings.minimum_paired_repeats,
+                    learn_preferences=True, repeat_budgets={pair.key: max_repeats for pair in extended},
+                    minimum_per_hypothesis=settings.rollout_repeats, minimum_vote_margin=2,
+                )
+            else:
+                examples, labels = initial_examples, initial_labels
+            if completed_plans and auxiliary_out is not None:
+                examples = _attach_plan_values(
+                    candidate, pairs, labels, list(examples), history, rollout_options["batch_size"],
+                )
     finally:
         candidate.train(modes[0])
         opponent.train(modes[1])
 
-    if adaptive:
-        examples, labels = _paired_results(
-            pairs, outcomes, settings.rollout_repeats, settings.minimum_paired_repeats,
-            learn_preferences=True, repeat_budgets={pair.key: max_repeats for pair in extended},
-            minimum_per_hypothesis=settings.rollout_repeats, minimum_vote_margin=2,
-        )
-    else:
-        examples, labels = initial_examples, initial_labels
     rescued_targets = dropped_targets = reversed_targets = 0
     if adaptive:
         for initial, final in zip(initial_labels, labels, strict=True):
@@ -517,6 +610,10 @@ def collect_mcts_policy_pairs(
             "no_supported_preferences" if three_turn else "no_supported_search_moves"
         ),
         "map_seeds": list(map(int, maps)), "arena_chunks": chunks, "captured_pairs": len(pairs),
+        "target_source": "completed_turn_plans" if completed_plans else "first_actions",
+        "paired_plan_value_worlds": sum(
+            len(row.value_targets) for row in examples if getattr(row, "value_targets", None) is not None
+        ),
         "target_map_seeds": [row["map_seed"] for row in labels
                              if row["reason"] in ("search_advantage_confirmed", "raw_advantage_confirmed")],
         "targets": len(examples), "completed_paired_repeats": sum(row["completed_repeats"] for row in labels),

@@ -85,6 +85,13 @@ def _auxiliary_loss(candidate, batch, training, *, use_engine_constraint):
     return value, belief, consistency, bridge, engine_constraint
 
 
+def _paired_value_loss(value_head, pairs, device):
+    features = torch.cat([row.value_features.detach() for row in pairs]).to(device=device, dtype=torch.float32)
+    targets = torch.cat([row.value_targets.detach() for row in pairs]).to(device=device, dtype=torch.float32)
+    values = value_head(features).squeeze(-1)
+    return F.smooth_l1_loss(values[:, 1] - values[:, 0], targets[:, 1] - targets[:, 0])
+
+
 def fit_joint_mcts_heads(
     candidate: torch.nn.Module,
     policy_examples: Sequence[TurnPlanPolicyTarget],
@@ -118,6 +125,9 @@ def fit_joint_mcts_heads(
     constraint_rows = np.flatnonzero(constraint_mask)
     constraint_quota = round(batch_size * constraint_fraction) if constraint_weight > 0 else 0
     paired = [example for example in policy_examples if example.comparison_index is not None]
+    paired_value_examples = [example for example in paired if example.value_features is not None]
+    if any(row.value_features.shape[-1] != candidate.config.d_model for row in paired_value_examples):
+        raise ValueError("paired leaf value features do not match the model width")
     report = {
         "updates": 0, "policy_updates": 0, "value_updates": 0, "belief_updates": 0,
         "terminal_value_examples": len(value_rows), "hidden_belief_examples": len(belief_rows),
@@ -126,6 +136,7 @@ def fit_joint_mcts_heads(
         "paired_policy_examples": len(paired),
         "raw_preferred_policy_examples": sum(example.preference < 0.5 for example in paired),
         "alternative_preferred_policy_examples": sum(example.preference > 0.5 for example in paired),
+        "paired_value_examples": len(paired_value_examples), "paired_value_samples": 0,
     }
     if not policy_examples or not value_rows or not belief_rows:
         return None, {**report, "reason": "insufficient_joint_training_labels"}
@@ -172,8 +183,11 @@ def fit_joint_mcts_heads(
             value, belief, consistency, bridge, engine_constraint = _auxiliary_loss(
                 candidate, auxiliary_batch, training, use_engine_constraint=constraint_samples > 0,
             )
+            value_pairs = [row for row in policy_batch if row.value_features is not None]
+            gap = _paired_value_loss(candidate.value_head, value_pairs, device) if value_pairs else value.new_zeros(())
             total = (
-                training.policy_weight * policy + training.value_weight * value + training.belief_weight * belief
+                training.policy_weight * policy + training.value_weight * (value + 0.25 * gap)
+                + training.belief_weight * belief
                 + training.belief_entity_consistency_weight * consistency + training.bridge_constraint_weight * bridge
                 + constraint_weight * engine_constraint
             )
@@ -184,8 +198,9 @@ def fit_joint_mcts_heads(
             if not torch.isfinite(norm):
                 return None, {**report, "reason": "nonfinite_joint_fit"}
             optimizer.step()
-            losses.append(torch.stack((total, policy, value, belief, consistency, bridge, engine_constraint)).detach())
+            losses.append(torch.stack((total, policy, value, belief, consistency, bridge, engine_constraint, gap)).detach())
             report["engine_action_constraint_samples"] += constraint_samples
+            report["paired_value_samples"] += sum(row.value_features.shape[0] for row in value_pairs)
             completed = len(losses)
             report.update(updates=completed, policy_updates=completed, value_updates=completed, belief_updates=completed)
         proposal = joint_mcts_head_state(candidate)
@@ -194,7 +209,7 @@ def fit_joint_mcts_heads(
         metrics = torch.stack(losses).mean(dim=0).cpu().tolist()
         names = (
             "loss", "policy_loss", "value_loss", "belief_loss", "belief_consistency_loss", "belief_bridge_loss",
-            "engine_action_constraint_loss",
+            "engine_action_constraint_loss", "paired_value_gap_loss",
         )
         report.update({f"mean_{name}": value for name, value in zip(names, metrics, strict=True)})
         if optimizer_state_out is not None:

@@ -1,5 +1,4 @@
 import json
-from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -10,6 +9,7 @@ import torch
     (False, (), 1, 8),
     (True, (), 2, 8),
     (True, ("--policy-fit-attempts", "1", "--candidate-screen-maps", "6"), 1, 6),
+    (True, ("--completed-plan-targets", "--three-turn-require-particle-agreement"), 2, 8),
 ])
 def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(
     tmp_path, monkeypatch, capsys, three_turn, fit_args, attempts, screen_maps,
@@ -25,6 +25,8 @@ def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(
     monkeypatch.setattr(script.torch, "set_num_threads", lambda *_: None)
     monkeypatch.setattr(script, "value_replay_identity", lambda *args, **kwargs: {"feature_width": 2})
     calls = []
+    completed_plans = "--completed-plan-targets" in fit_args
+    next_actions = 0 if completed_plans else 40
 
     def run_round(model, frozen, training, mcts, settings, *, evaluation_seed, seed_ledger, run_directory,
                   replay_directory, replay_identity, pool_options, checkpoint_path):
@@ -39,8 +41,14 @@ def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(
         assert "policy_fit_attempts" not in replay_identity and "candidate_screen_maps" not in replay_identity
         if three_turn:
             config = pool_options["verified_turn_reply"]
-            assert replay_identity["pool"]["verified_turn_reply"] == asdict(config)
-            assert (config.max_reply_actions, config.max_next_turn_actions, config.min_gain) == (70, 40, 0.05)
+            expected_config = {
+                "max_reply_actions": 70, "max_next_turn_actions": next_actions, "min_gain": 0.05,
+            }
+            if completed_plans:
+                expected_config["require_particle_agreement"] = True
+            assert replay_identity["pool"]["verified_turn_reply"] == expected_config
+            assert config.max_next_turn_actions == next_actions
+            assert settings.completed_plan_targets == config.require_particle_agreement == completed_plans
             assert settings.rollout_batch_size == 16 and pool_options["max_envs"] == 4
             assert "rollout_batch_size" not in replay_identity and "rollout_batch_size" not in pool_options
             assert settings.rollout_max_repeats == 6 and settings.rollout_tie_extension_fraction == 0.5
@@ -85,7 +93,7 @@ def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(
         "--search-top-actions", "5", "--value-scale", "0.125", *fit_args,
     ]
     if three_turn:
-        args.extend(("--three-turn", "--three-turn-reply-max-actions", "70", "--three-turn-next-max-actions", "40",
+        args.extend(("--three-turn", "--three-turn-reply-max-actions", "70", "--three-turn-next-max-actions", str(next_actions),
                      "--rollout-batch-size", "16", "--rollout-max-repeats", "6",
                      "--rollout-tie-extension-fraction", "0.5"))
     else:
@@ -107,11 +115,12 @@ def test_native_policy_cli_logs_incumbent_and_keeps_replay_across_rounds(
     assert ("MCTS policy arena | maps=2/2 | required=2 | old_raw=0.2500 | old_mcts=0.5000 | new_raw=0.5000 | "
             "new_mcts=1.0000 | failed=none") in output
     if three_turn:
-        assert "MCTS three-turn | attempted=4 | completed=3 | selected=2 | verified=1" in output
+        horizon = "turn-reply" if completed_plans else "three-turn"
+        assert f"MCTS {horizon} | attempted=4 | completed=3 | selected=2 | verified=1" in output
         assert "MCTS adaptive rollouts | repeats=3->6 | extended=1" in output
         assert "verified=0->1 | rescued=1 | dropped=0 | reversed=0" in output
         assert "MCTS preference confidence | mean=0.2500" in output
-        assert report["verified_turn_reply"]["max_next_turn_actions"] == 40
+        assert report["verified_turn_reply"]["max_next_turn_actions"] == next_actions
 
 
 @pytest.mark.parametrize(("evaluate_saved", "screen_only", "blocks", "positive_screen"), [

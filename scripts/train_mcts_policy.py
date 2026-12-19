@@ -109,7 +109,7 @@ def _arguments(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argpars
     three_turn = parser.add_argument_group("Three-turn policy teacher")
     three_turn.add_argument(
         "--three-turn", action="store_true",
-        help="Compare moves through the next own turn and train policy, value and belief jointly",
+        help="Compare complete turn rollouts and train policy, value and belief jointly",
     )
     three_turn.add_argument(
         "--three-turn-reply-max-actions", type=int, default=64,
@@ -117,10 +117,20 @@ def _arguments(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argpars
     )
     three_turn.add_argument(
         "--three-turn-next-max-actions", type=int, default=32,
-        help="Per-branch action cap for the candidate's next turn",
+        help="Per-branch action cap for the next own turn. Zero scores after the opponent's reply",
     )
     three_turn.add_argument("--three-turn-min-gain", type=float, default=0.05)
+    three_turn.add_argument(
+        "--three-turn-require-particle-agreement", action="store_true",
+        help="Keep raw when the search challenger loses on either matched belief world",
+    )
+    three_turn.add_argument(
+        "--completed-plan-targets", action="store_true",
+        help="Label terminal continuations from completed plans and train paired value at their leaves",
+    )
     args = parser.parse_args(argv)
+    if not args.three_turn and (args.completed_plan_targets or args.three_turn_require_particle_agreement):
+        parser.error("--completed-plan-targets and --three-turn-require-particle-agreement require --three-turn")
     if args.arena_on_positive_screen and (args.screen_only or args.proposal_in is not None):
         parser.error("--arena-on-positive-screen is mutually exclusive with --screen-only and --proposal-in")
     if args.policy_fit_blocks:
@@ -175,13 +185,16 @@ def _log_arena(arena):
     print(f"MCTS policy arena | {maps} | {scores_text} | failed={failed}", flush=True)
 
 
-def _log_three_turn_collection(collection):
+def _log_turn_collection(collection, *, third_turn):
     chunks = collection["arena_chunks"]
     attempted = sum(chunk.get("three_turn_attempted_roots", 0) for chunk in chunks)
     scored = sum(chunk.get("three_turn_scored_roots", 0) for chunk in chunks)
     selected = sum(chunk.get("three_turn_changed_moves", 0) for chunk in chunks)
-    print(f"MCTS three-turn | attempted={attempted} | completed={scored} | selected={selected} | "
-          f"verified={collection['targets']}", flush=True)
+    disagreed = sum(chunk.get("three_turn_particle_disagreement_roots", 0) for chunk in chunks)
+    simulated = sum(chunk.get("three_turn_simulated_actions", 0) for chunk in chunks)
+    horizon = "three-turn" if third_turn else "turn-reply"
+    print(f"MCTS {horizon} | attempted={attempted} | completed={scored} | selected={selected} | "
+          f"verified={collection['targets']} | disagreement_vetoes={disagreed} | simulated={simulated}", flush=True)
     if "verified_per_hour" in collection:
         print(f"MCTS preferences | raw={collection['raw_preferred']} | mcts={collection['mcts_preferred']} | "
               f"verified/hour={collection['verified_per_hour']:.1f}", flush=True)
@@ -211,6 +224,7 @@ def main(argv: list[str] | None = None) -> None:
                 max_reply_actions=args.three_turn_reply_max_actions,
                 max_next_turn_actions=args.three_turn_next_max_actions,
                 min_gain=args.three_turn_min_gain,
+                require_particle_agreement=args.three_turn_require_particle_agreement,
             )
         training = training_config_from_args(args)
         settings = MCTSPolicyCurriculum(
@@ -221,6 +235,7 @@ def main(argv: list[str] | None = None) -> None:
             rollout_batch_size=args.rollout_batch_size,
             rollout_max_repeats=args.rollout_max_repeats,
             rollout_tie_extension_fraction=args.rollout_tie_extension_fraction,
+            completed_plan_targets=args.completed_plan_targets,
             minimum_paired_repeats=args.minimum_paired_repeats,
             minimum_positive_positions=args.minimum_positive_positions, policy_updates=args.policy_updates,
             policy_learning_rate=args.policy_learning_rate, policy_anchor_weight=args.policy_anchor_weight,
@@ -271,7 +286,7 @@ def main(argv: list[str] | None = None) -> None:
     replay_pool_options = dict(pool_options)
     if verified_turn_reply is not None:
         pool_options["verified_turn_reply"] = verified_turn_reply
-        replay_pool_options["verified_turn_reply"] = asdict(verified_turn_reply)
+        replay_pool_options["verified_turn_reply"] = verified_turn_reply.replay_options()
     replay_identity = {
         **value_replay_identity(candidate, training, visible_action_history=args.visible_action_history),
         "feature_source": "verified_native_mcts_decision",
@@ -317,14 +332,17 @@ def main(argv: list[str] | None = None) -> None:
         child.finish(report, plots=False)
         if verified_turn_reply is not None:
             if not settings.replay_only:
-                _log_three_turn_collection(report["collection"])
+                _log_turn_collection(
+                    report["collection"], third_turn=verified_turn_reply.max_next_turn_actions > 0,
+                )
             fit = report.get("policy_fit", {})
             print(f"MCTS joint fit | policy={fit.get('policy_updates', 0)} | "
                   f"value={fit.get('value_updates', 0)} | belief={fit.get('belief_updates', 0)} | "
                   f"terminal labels={report.get('auxiliary_terminal_value_targets', 0)} | "
                   f"hidden-map labels={report.get('auxiliary_hidden_belief_targets', 0)} | "
                   f"engine labels={report.get('auxiliary_engine_action_constraint_targets', 0)} | "
-                  f"engine samples={fit.get('engine_action_constraint_samples', 0)}", flush=True)
+                  f"engine samples={fit.get('engine_action_constraint_samples', 0)} | "
+                  f"paired value samples={fit.get('paired_value_samples', 0)}", flush=True)
         if "policy_arena" in report:
             _log_arena(report["policy_arena"])
         summary = {

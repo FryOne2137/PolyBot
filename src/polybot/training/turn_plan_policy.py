@@ -22,10 +22,21 @@ class TurnPlanPolicyTarget:
     comparison_index: int | None = None
     preference: float = 1.0
     preference_weight: float = 1.0
+    value_features: torch.Tensor | None = None
+    value_targets: torch.Tensor | None = None
 
     def __post_init__(self):
         if not isinstance(self.index, (int, np.integer)) or not 0 <= self.index < len(self.actions):
             raise ValueError("the policy target index must identify a legal action")
+        if self.value_features is not None or self.value_targets is not None:
+            features, targets = self.value_features, self.value_targets
+            if (self.comparison_index is None or not isinstance(features, torch.Tensor)
+                    or not isinstance(targets, torch.Tensor) or features.ndim != 3
+                    or features.shape[0] == 0 or features.shape[1] != 2 or features.shape[2] == 0
+                    or targets.shape != features.shape[:2] or not features.is_floating_point()
+                    or not targets.is_floating_point() or not torch.isfinite(features).all()
+                    or not torch.isfinite(targets).all() or (targets.abs() > 1).any()):
+                raise ValueError("paired leaf values require two finite features and targets per world")
         if self.comparison_index is None:
             return
         if (not isinstance(self.comparison_index, (int, np.integer))

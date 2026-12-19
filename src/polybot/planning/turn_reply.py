@@ -70,6 +70,7 @@ class PairedTurnResult:
     unfinished_branches: int
     next_actions: np.ndarray | None = None
     followup_leaves: tuple[FollowupTurnLeaf | None, ...] | None = None
+    action_traces: tuple[tuple[int, ...], ...] | None = None
 
 
 class TurnReplySearch:
@@ -167,17 +168,21 @@ class TurnReplySearch:
         # All candidates start from clones of the same hypotheses. The live
         # simulator is only used to build the detached worlds.
         branches = [world.clone() for world in worlds for _ in actions]
-        scores, ready, steps, _ = self._rollout_batch(
+        scores, ready, steps, _, _ = self._rollout_batch(
             branches, np.tile(actions, len(worlds)), np.full(len(branches), root_player),
         )
         return scores.reshape(len(worlds), len(actions)), ready.reshape(len(worlds), len(actions)), branches, steps
 
-    def _rollout_batch(self, branches, actions, root_players, *, source_events=None, opponent_models=None):
+    def _rollout_batch(self, branches, actions, root_players, *, source_events=None, opponent_models=None,
+                       capture_traces=False):
         scores = np.full(len(branches), np.nan, dtype=np.float64)
         observed_reply = np.zeros(len(branches), dtype=bool)
         ready = np.zeros(len(branches), dtype=bool)
+        traces = [[] for _ in branches] if capture_traces else None
         for index, (branch, action) in enumerate(zip(branches, actions, strict=True)):
             winner = _step_world(branch, int(action))
+            if traces is not None:
+                traces[index].append(int(action))
             if winner is not None:
                 scores[index] = _outcome(winner, root_players[index])
 
@@ -208,10 +213,12 @@ class TurnReplySearch:
                     inference_rows += evaluated
                 for index, action in zip(rows, chosen, strict=True):
                     winner = _step_world(branches[index], action)
+                    if traces is not None:
+                        traces[index].append(int(action))
                     if winner is not None:
                         scores[index] = _outcome(winner, root_players[index])
                 simulated_actions += len(rows)
-        return scores, ready, simulated_actions, inference_rows
+        return scores, ready, simulated_actions, inference_rows, traces
 
     def _continuation_actions(self, branches, rows, opponent, source_events, root_players, *, opponent_models=None):
         actions = np.empty(len(rows), dtype=np.int32)
@@ -243,10 +250,11 @@ class TurnReplySearch:
 
     @torch.inference_mode()
     def score_paired_replies(self, branches, actions, root_players, source_events, *, prepare_followup=False,
-                             value_scale=1.0, opponent_models=None):
+                             value_scale=1.0, opponent_models=None, capture_traces=False):
         """Score paired candidates on detached worlds at the start of their next turn."""
-        scores, ready, steps, inference_rows = self._rollout_batch(
+        scores, ready, steps, inference_rows, traces = self._rollout_batch(
             branches, actions, root_players, source_events=source_events, opponent_models=opponent_models,
+            capture_traces=capture_traces,
         )
         complete = (np.isfinite(scores) | ready).reshape(-1, 2).all(axis=1)
         rows = np.flatnonzero(ready & np.repeat(complete, 2))
@@ -262,15 +270,18 @@ class TurnReplySearch:
         elif rows.size:
             scores[rows] = 0.0
         unfinished = int((~(np.isfinite(scores) | ready)).sum())
-        return PairedTurnResult(scores.reshape(-1, 2), steps, inference_rows, unfinished, next_actions)
+        return PairedTurnResult(
+            scores.reshape(-1, 2), steps, inference_rows, unfinished, next_actions,
+            action_traces=tuple(map(tuple, traces)) if traces is not None else None,
+        )
 
     @torch.inference_mode()
     def score_followup_turns(self, branches, root_players, source_events, first_actions, previous_scores, *,
-                             max_actions, value_scale=1.0, capture_leaves=False):
+                             max_actions, value_scale=1.0, capture_leaves=False, capture_traces=False):
         """Play the second own turn and score the opposing observer at the handoff."""
         scores = np.where(first_actions >= 0, np.nan, previous_scores.reshape(-1))
         handed_off = np.zeros(len(branches), dtype=bool)
-        traces = [[] for _ in branches] if capture_leaves else None
+        traces = [[] for _ in branches] if capture_leaves or capture_traces else None
         simulated_actions = inference_rows = 0
         for depth in range(max_actions):
             rows = np.flatnonzero(np.isnan(scores) & ~handed_off)
@@ -310,6 +321,7 @@ class TurnReplySearch:
         return PairedTurnResult(
             scores.reshape(-1, 2), simulated_actions, inference_rows, unfinished,
             followup_leaves=None if followup_leaves is None else tuple(followup_leaves),
+            action_traces=tuple(map(tuple, traces)) if capture_traces else None,
         )
 
     def _score_branches(self, worlds, actions, root_player):

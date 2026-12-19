@@ -13,6 +13,7 @@ from polybot.training.mcts_joint_fit import (
     joint_mcts_head_state,
     load_joint_mcts_head_state,
 )
+from polybot.training.mcts_policy_curriculum import _policy_replay, _reserve_map_schedules
 from polybot.training.replay_buffer import TrainingExample
 from polybot.training.turn_plan_policy import TurnPlanPolicyTarget
 
@@ -95,6 +96,36 @@ def test_joint_mcts_requires_a_terminal_target_to_fit():
     assert proposal is None and report["updates"] == 0
     assert report["reason"] == "insufficient_joint_training_labels"
     assert optimizer_state == {"untouched": True}
+
+
+def test_joint_mcts_replays_leaf_values_with_legacy_policy_targets(tmp_path):
+    model, target = _model_and_target()
+    legacy = replace(target, comparison_index=0)
+    features = torch.arange(64, dtype=torch.float32).reshape(2, 2, 16) / 64
+    outcomes = torch.tensor([[0.5, -0.75], [0.0, -0.5]])
+    paired = replace(legacy, value_features=features, value_targets=outcomes)
+    ledger = tmp_path / "maps.sqlite"
+    split = "mcts_policy_train"
+    seeds = _reserve_map_schedules(ledger, [(split, 1, 2)])[split]
+    _policy_replay(ledger, "example", [legacy], seeds[:1], seeds)
+    replay, maps = _policy_replay(ledger, "example", [paired], seeds[1:], seeds)
+    assert maps == set(seeds)
+    assert replay[0].value_features is None and replay[0].value_targets is None
+    torch.testing.assert_close(replay[1].value_features, features)
+    torch.testing.assert_close(replay[1].value_targets, outcomes)
+
+    with torch.no_grad():
+        values = model.value_head(features).squeeze(-1)
+        expected = torch.nn.functional.smooth_l1_loss(
+            values[:, 1] - values[:, 0], outcomes[:, 1] - outcomes[:, 0],
+        ).item()
+    proposal, report = fit_joint_mcts_heads(
+        model, replay, [_example(terminal=True, hidden=True)], TrainingConfig(map_size=3),
+        updates=1, batch_size=2, learning_rate=1e-3, seed=7,
+    )
+    assert proposal is not None
+    assert report["paired_value_examples"] == 1 and report["paired_value_samples"] == 2
+    assert report["mean_paired_value_gap_loss"] == pytest.approx(expected)
 
 
 def test_joint_mcts_reserves_engine_constraint_rows_and_uses_their_loss(monkeypatch):
